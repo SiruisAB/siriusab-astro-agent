@@ -16,7 +16,33 @@
 启动.bat --repl          :: 旧式逐行交互
 启动.bat --mode research :: 直接进科研构思模式
 启动.bat --model glm     :: 指定模型档案
+启动原生工作台.bat       :: 实验性 Rust/egui 窗口，共用当前 Python 引擎
+启动原生工作台.bat --test :: 离线运行原生端回归测试，不启动界面或模型
+启动原生工作台.bat --build-only :: 编译到标准 release 目录，不启动界面
+启动原生工作台.bat --verify :: 隔离目录编译 release，不影响已打开的窗口
 ```
+
+原生工作台是仍在验收中的 Rust/egui 客户端，不替换默认的 `启动.bat`；两个入口共用同一 Python 服务和数据。
+原生端包含对话/审批/恢复、工作区文件与 Chat 附件、Markdown 预览、模型与网页顾问设置、技能审阅、
+记忆与科研知识、实验记录、子 Agent 报告和执行记录。网页顾问任务与获准的只读画面会在对应页面轮询；
+画面需人工开启，离开页面暂停，不保存也不发给模型。首次编译需要本机 Visual Studio C++ x64/x86 Build Tools；
+Rust 工具链及 Cargo 缓存保存在被忽略的 `.workbench/` 中。
+
+原生窗口左栏提供项目文件夹选择、会话筛选和会话/已归档列表，设置固定在左下角。
+会话行可归档或恢复，完整消息、记忆版本与检查点会保留；有运行中或待审批任务时须先处理任务。
+对话输入框下方可选择供应商、模型、思考强度和操作模式：默认审批沿用原规则，逐次确认要求审核工具调用，只读阻止修改工具和非白名单命令。
+只读模式仍保存应用的会话和任务记录。恢复待审批任务沿用原模型与审批模式。
+原生 Agent 对话支持直接拖入文件，也可点「＋ 附件」多选。支持 PDF、PNG/JPEG/WebP、Word/Excel/PPT（OOXML）及 CSV、Markdown、文本和常见代码文件。每轮最多 8 个，单个 12 MiB、合计 32 MiB；图片需要模型支持视觉，默认 PDF 模式提取文字。
+拖入只会在当前项目的 `.workbench/attachments/` 建立本地副本，不修改原文件。可移除后再发送；按 Enter 发送后，所选附件内容才交给模型。会话历史的消息正文仅保留文件名；本地暂存副本和任务检查点可能包含附件内容，请勿分享使用过的项目目录。
+顶部「项目文件」打开文件侧栏。宽窗口中侧栏位于最右侧，可拖动宽度；窄窗口中用主区浏览，隐藏文件后返回原页面。文件列表与预览分栏并各自滚动，长代码支持横向滚动，Markdown 可切换排版。
+
+选定的项目文件夹是文件工具与 Shell 的工作目录，各项目使用自己的会话、任务、技能和科研记录，
+首次打开继承主工作台模型配置；项目设置保存在该项目内。项目切换清空旧项目附件、技能和预览，保留未发送的文字，
+下次启动恢复最后选中的可用项目。项目目录注册表保存在主工作台 `.workbench/projects.db`。
+所有项目服务由同一个 Python 进程在本机回环端口托管。原生端校验服务能力和代码版本；已有服务过旧时，
+会保留原服务并在独立端口启动更新版本，端口记录在 `.workbench/native-backend.json`。
+启动脚本将构建好的 exe 复制到 `.workbench/native-runtime/<内容哈希>/` 再运行，避免正在打开的窗口锁住下一次构建输出；
+相同版本复用副本，旧窗口保持运行。构建或测试失败时脚本返回非零退出码。
 
 环境已建好在 `.conda\`（Python 3.12.11）。若需重建：
 
@@ -25,13 +51,29 @@ E:\anaconda3\python.exe -m venv .conda
 .\.conda\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+**前置要求**：本机的 shell 能力统一使用 **PowerShell 7（pwsh）**，不使用 Windows PowerShell 5.1。
+终端面板、`run_powershell` 工具与网页顾问启动器都经 `shell_env.pwsh()` 解析解释器；
+找不到时给出明确提示而**不静默回落**。安装：`winget install --id Microsoft.PowerShell`。
+
 ### 工作台
 
 启动后，左侧可以切换**任务**和 **Chat**，中间查看流式会话，右侧查看执行记录、处理命令审批或浏览工作区文件。
 
 - **任务**提供通用 Agent、科研构思和代码工程三种模式。任务会话按模式保存在 `.workbench/`。
 - **Chat**直接读取原来 `sessions.db` 中的聊天记录。可以在右侧打开工作区文件，把支持的文件附加到下一条消息。
-- 默认用 Microsoft Edge 应用窗口打开：按鼠标所在屏幕的可用区域居中，宽约 88%、高约 86%，最大 1440×960 逻辑像素；避开任务栏，不自动全屏或最大化。窗口仍可手动缩放、最大化。找不到 Edge 时用系统默认浏览器，窗口大小由浏览器决定。工作台只监听 `127.0.0.1:8765`。也可以运行 `启动.bat --port 8766` 指定端口。
+- 工作台窗口用**本项目的浏览器内核**打开：按**鼠标所在屏幕**的可用区域（不含任务栏）**等比缩放并居中**。
+  设计基准 1280×820（与 DeepSeek Harness 的默认窗口一致），宽高同比放大到可用区约 90%，
+  因此不同尺寸屏幕上版式比例一致：1366×768 → 1023×655，1920×1080 → 1450×929，4K → 2967×1901。
+  窗口始终完整落在可用区内并留出边距，不自动全屏或最大化，仍可手动缩放。
+  **内核可换**：由 `browser_env.resolve()` 统一解析（工作台窗口与网页顾问共用同一选择），
+  顺序为 `ASTRO_APP_BROWSER` / `ASTRO_BROWSER` 环境变量 → 设置里的「浏览器 exe 路径」→
+  自动查找（`%LOCALAPPDATA%\astro-agent\browsers\` 下的便携内核 → Thorium → Chromium → Edge → Chrome）。
+  实测同一个工作台界面：ungoogled-chromium 7 进程 343 MB，Edge 8 进程 419 MB。
+  **应用窗口使用独立 profile**（`.workbench/workbench-window-profile`）：复用默认 profile 时
+  Edge 会把命令交给已运行的浏览器进程，`--window-size`/`--window-position` 被忽略，
+  窗口会恢复成上次的任意尺寸与位置（实测 1920×1080 屏得到 10,10,945×1012）。找不到任何浏览器时
+  用系统默认浏览器，窗口大小由浏览器决定。工作台只监听 `127.0.0.1:8765`；
+  可用 `启动.bat --port 8766` 指定端口。
 - 界面、会话列表先启动，任务引擎在后台加载；输入框下方会显示加载状态。天文计算库只在调用相关工具时加载，不拖慢文件、代码和普通对话任务。
 - 重复双击启动脚本会复用同一项目的已运行服务，不再初始化一套引擎；不会关闭其他进程。修改代码或 `.env` 后，请先在原启动窗口按 Ctrl+C 停止服务，再重新启动。
 - 拖动分栏线调整宽度，双击还原默认宽度。打开文件会显示可放大的代码高亮预览，窄窗口下使用覆盖面板。
@@ -200,9 +242,27 @@ API URL、API Key、接口类型，以及可选的上下文窗口和流式用量
 
 浏览器与代理：
 
-- **选择哪个浏览器**：启动器按 `ASTRO_WEB_BROWSER`（显式 exe 路径）→ Thorium → Chromium →
-  ungoogled-chromium → Chrome → Edge 的顺序取第一个存在的。Edge 排最后，它捆绑的后台服务最多。
-  想固定用某个：`setx ASTRO_WEB_BROWSER "D:\thorium\thorium.exe"`（新开窗口生效；清空即恢复默认）。
+- **空闲自动关闭**：设置里「空闲自动关闭专用浏览器（分钟）」默认 0（不启用），
+  设为 1–240 后，工作台每 30 秒检查一次：只有在**普通专用浏览器**模式下、没有待审批或执行中的
+  顾问任务、且空闲超过阈值时才关闭。它只关闭 `启动网页顾问.bat` 记在
+  `.workbench/web-advisor-browser.json` 里的那个实例（PID 与映像名双重校验，防 PID 复用误判），
+  **不会关闭你手动打开的浏览器或指纹浏览器**。计时起点取「最近任务活动」与「浏览器启动时刻」
+  中较晚者，所以刚启动的浏览器不会因为几天前的旧任务被立刻关掉。关闭优先走 CDP `Browser.close`，
+  失败才终止记录的进程树。
+- **指定浏览器**：一处配置同时作用于**工作台窗口**与**网页顾问**，由 `browser_env.resolve()` 解析：
+  `ASTRO_APP_BROWSER`（仅工作台窗口）/ `ASTRO_BROWSER`（两者）→ 设置里的「浏览器 exe 路径」
+  → 自动查找。启动器不再自行维护清单，改为调用同一份解析，避免两边不一致。
+  注意用户级环境变量要等资源管理器重启才被新窗口继承，所以改配置比改环境变量可靠。
+- **自动查找顺序**：`%LOCALAPPDATA%\astro-agent\browsers\` 下的便携内核 → Thorium → Chromium →
+  Edge → Chrome。Edge 内核最重、捆绑后台服务最多，所以排在后面。
+  实测同一个工作台界面：ungoogled-chromium 7 进程 343 MB，Edge 8 进程 419 MB。
+  想固定用某个：设置里填绝对路径，或 `setx ASTRO_APP_BROWSER "D:\thorium\thorium.exe"`。
+- **统一使用 PowerShell 7（pwsh）**：`启动网页顾问.bat`、界面「打开专用浏览器」按钮、终端面板和
+  `run_powershell` 工具都经 `shell_env.pwsh()` 解析解释器，找不到 pwsh 时明确报错而**不回落 5.1**。
+  原因是 5.1 会在无 BOM 的 `.ps1` 上按 ANSI 解码，中文注释直接破坏脚本解析（实测报
+  `The Try statement is missing its Catch or Finally block`）。安装：`winget install --id Microsoft.PowerShell`。
+- **选择哪个浏览器**：同样由 `browser_env.resolve()` 决定（与工作台窗口共用）。
+  想固定用某个：设置里填绝对路径，或 `setx ASTRO_WEB_BROWSER "D:\thorium\thorium.exe"`。
 - **启动参数**：专用浏览器固定加 `--disable-extensions --disable-component-update
   --disable-background-networking`。顾问 profile 只需要登录 Cookie，扩展是纯开销：
   实测同一台机器、同一个 Gemini 页面，加载 7 个扩展时为 11 进程 / 1484 MB，

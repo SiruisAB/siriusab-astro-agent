@@ -65,6 +65,9 @@ class ChatStore(MemoryStoreMixin):
                     "ALTER TABLE chat_sessions ADD COLUMN params TEXT NOT NULL DEFAULT '{}'"
                 )
                 db.commit()
+            if "archived" not in cols:
+                db.execute("ALTER TABLE chat_sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+                db.commit()
             message_cols = {r[1] for r in db.execute("PRAGMA table_info(chat_messages)").fetchall()}
             if "metadata" not in message_cols:
                 db.execute("ALTER TABLE chat_messages ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
@@ -79,15 +82,30 @@ class ChatStore(MemoryStoreMixin):
 
     # ---------- 会话元数据 ----------
 
-    def list_sessions(self) -> list[dict]:
-        """全部会话，最近更新的在前。"""
+    def list_sessions(self, *, include_archived=False) -> list[dict]:
+        """Active conversations, with optional reversible archives."""
         with closing(self._conn()) as db:
             rows = db.execute(
-                "SELECT session_id, title, created, updated FROM chat_sessions"
+                "SELECT session_id, title, created, updated, archived FROM chat_sessions"
+                + ("" if include_archived else " WHERE archived = 0") +
                 " ORDER BY updated DESC, created DESC"
             ).fetchall()
-        return [{"id": r[0], "title": r[1], "created": r[2], "updated": r[3]}
+        return [{"id": r[0], "title": r[1], "created": r[2], "updated": r[3], "archived": bool(r[4])}
                 for r in rows]
+
+    def is_archived(self, sid: str) -> bool:
+        with closing(self._conn()) as db:
+            row = db.execute("SELECT archived FROM chat_sessions WHERE session_id = ?", (sid,)).fetchone()
+        return bool(row and row[0])
+
+    def archive_session(self, sid: str, archived: bool) -> None:
+        if type(archived) is not bool:
+            raise ValueError("归档状态必须为布尔值")
+        with closing(self._conn()) as db, db:
+            result = db.execute("UPDATE chat_sessions SET archived = ?, updated = ? WHERE session_id = ?",
+                                (int(archived), _now(), sid))
+            if not result.rowcount:
+                raise LookupError("会话不存在")
 
     def create_session(self, title: str = PLACEHOLDER_TITLE) -> str:
         sid = "s" + uuid.uuid4().hex[:12]

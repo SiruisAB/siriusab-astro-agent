@@ -34,3 +34,6 @@ tests/**/_*
 Thumbs.db
 .idea/
 .vscode/
+
+# 本地编译生成的原生快速启动副本
+Astro Agent.exe

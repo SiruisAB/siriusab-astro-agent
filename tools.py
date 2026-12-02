@@ -37,6 +37,7 @@ from langgraph.prebuilt import InjectedState
 from langgraph.types import Command, interrupt
 from langgraph.errors import GraphBubbleUp
 from hitl import UserAnswer
+import shell_env
 
 # Astronomy libraries are loaded only when an astronomy tool is actually used.
 # File, shell, history and literature workflows do not need their startup cost.
@@ -48,16 +49,27 @@ from hitl import UserAnswer
 _RESULTS_DIR = Path(__file__).parent / "results"
 
 
+def project_root():
+    """Use the active workspace without changing the process-wide cwd."""
+    from turn_control import CURRENT
+    control = CURRENT.get()
+    return Path(getattr(control, "project_dir", None) or Path(__file__).resolve().parent)
+
+
 def _save_and_reference(name: str, content: str, keep_chars: int = 500) -> str:
     """结果落盘，返回"摘要前缀 + 引用路径"。
 
     文件名清洗为安全字符后带 uuid 后缀——原先用秒级时间戳，同一秒内两次同名
     查询（如连续查两次 Vega）会互相覆盖，底层结果静默丢失。
     """
-    _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    from turn_control import CURRENT
+    if getattr(CURRENT.get(), "approval_mode", None) == "read_only":
+        return content[:16000] + ("\n（只读模式：结果过长，未写入项目文件。）" if len(content) > 16000 else "")
+    results_dir = project_root() / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
     safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in name)[:60]
     ts = datetime.now().strftime("%m%d_%H%M%S")
-    path = _RESULTS_DIR / f"{safe}_{ts}_{uuid.uuid4().hex[:8]}.txt"
+    path = results_dir / f"{safe}_{ts}_{uuid.uuid4().hex[:8]}.txt"
     path.write_text(content, encoding="utf-8")
     head = content[:keep_chars].rstrip()
     return f"{head}\n\n[完整结果共 {len(content)} 字符，已存盘: results/{path.name}]"
@@ -271,8 +283,9 @@ _PROTECT_TURNS = 2  # 保护区：最近 N 个「用户对话轮次」不压缩�
 
 def _blocks_conn() -> sqlite3.Connection:
     """打开归档库；表结构与目录首次调用时自动创建。"""
-    _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(_BLOCKS_DB)
+    results_dir = project_root() / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(results_dir / "context_blocks.db")
     db.executescript(_BLOCKS_SCHEMA)
     return db
 
@@ -636,7 +649,7 @@ def _run(cmd_list: list, label: str) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=_TIMEOUT_SECONDS,
-            cwd=_TOOLS_DIR,  # 固定在项目目录，模型不会跑到别处乱执行
+            cwd=project_root(),
         )
         output = (result.stdout or "") + (result.stderr or "")
         output = output.strip() or "(命令执行完毕，无输出)"
@@ -653,10 +666,14 @@ def _run(cmd_list: list, label: str) -> str:
 
 @tool
 def run_powershell(command: str) -> str:
-    """在 Windows PowerShell 中执行命令并返回输出。适合文件操作、查看系统信息、运行 Windows 程序。
+    """在 PowerShell 7（pwsh）中执行命令并返回输出。适合文件操作、查看系统信息、运行 Windows 程序。
     命令超过 60 秒会被中断；执行前需要用户在终端确认。
     """
-    return _run(["powershell", "-NoProfile", "-Command", command], "PowerShell")
+    try:
+        executable = shell_env.pwsh()
+    except shell_env.ShellUnavailable as exc:
+        return f"无法执行：{exc}"
+    return _run([executable, "-NoProfile", "-NonInteractive", "-Command", command], "PowerShell")
 
 
 @tool

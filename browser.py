@@ -1,7 +1,7 @@
 """双栏文件浏览器 + 终端面板：左目录树、右内容预览、底部可呼出终端。
 
 /browse 进入，q / esc 退回对话。终端面板按 t 呼出/收起：
-- 输入条直接执行 PowerShell 命令（项目语义：PowerShell 每台 Windows 都有），
+- 输入条直接执行 PowerShell 命令（统一使用 PowerShell 7 / pwsh），
   输出显示在上方日志区，与目录树/预览同屏
 - cd 在 Python 侧记录当前目录（每条命令独立进程，靠 cwd 参数保持位置）
 - 执行在线程 worker 里跑，长命令不会冻结界面；60 秒超时兜底
@@ -19,6 +19,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import DirectoryTree, Footer, Input, RichLog, Static
 
+import shell_env
 from viewer import EXCLUDE_DIRS, PROJECT_DIR, to_renderable
 
 MAX_PREVIEW_BYTES = 1_000_000  # 超过 1MB 的文件不在双栏里整读，提示用 /view 切片
@@ -74,7 +75,7 @@ class BrowserScreen(Screen):
         with Vertical(id="term"):
             yield RichLog(id="termlog", markup=False, wrap=True)
             yield Input(
-                placeholder="终端命令（PowerShell）；/ 开头走对话命令（/mode /file …）",
+                placeholder="终端命令（pwsh）；/ 开头走对话命令（/mode /file …）",
                 id="termin",
             )
         yield Footer()
@@ -162,8 +163,13 @@ class BrowserScreen(Screen):
     @work(thread=True)
     def _exec(self, cmd: str) -> None:
         try:
+            executable = shell_env.pwsh()
+        except shell_env.ShellUnavailable as exc:
+            self.app.call_from_thread(self._log_result, cmd, "", f"[无法执行] {exc}", -1)
+            return
+        try:
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", cmd],
+                [executable, "-NoProfile", "-NonInteractive", "-Command", cmd],
                 cwd=self.cwd, capture_output=True, timeout=SHELL_TIMEOUT,
                 text=True, encoding="utf-8", errors="replace",
             )
@@ -174,7 +180,7 @@ class BrowserScreen(Screen):
             self.app.call_from_thread(self._log_result, cmd, "",
                                       f"[超时] 超过 {SHELL_TIMEOUT} 秒已终止", -1)
         except FileNotFoundError:
-            self.app.call_from_thread(self._log_result, cmd, "", "[找不到 powershell.exe]", -1)
+            self.app.call_from_thread(self._log_result, cmd, "", "[找不到 pwsh.exe（PowerShell 7）]", -1)
 
     def _log_result(self, cmd: str, out: str, err: str, code: int) -> None:
         log = self.query_one("#termlog", RichLog)
@@ -211,3 +217,4 @@ class _BrowserApp(App):
 def run_browser() -> None:
     """独立运行双栏浏览器（--repl 模式的 /browse；阻塞直至用户按 q 退出）。"""
     _BrowserApp().run()
+

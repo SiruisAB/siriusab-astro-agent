@@ -14,6 +14,7 @@ from pathlib import Path
 
 import aiohttp
 
+import shell_env
 from skill_store import no_links
 from web_browser import CDP, UserActionRequired, page_url, websocket_url
 from workbench_settings import normalize_cdp_endpoint, web_advisor_config
@@ -58,8 +59,13 @@ async def open_login_browser(root, config):
     if not script.is_file():
         raise FileNotFoundError("Browser launcher missing")
     # Only the project's fixed launcher is run, following an explicit UI click.
+    # 统一用 PowerShell 7（pwsh）：5.1 无 BOM 时会按 ANSI 读脚本，中文注释会破坏解析。
+    try:
+        interpreter = shell_env.pwsh()
+    except shell_env.ShellUnavailable as exc:
+        return {"status": "requires_user", "message": str(exc)}
     helper = await asyncio.create_subprocess_exec(
-        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+        interpreter, "-NoProfile", "-File", str(script),
         "-PythonExecutable", sys.executable,
         cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         creationflags=subprocess.CREATE_NO_WINDOW)
@@ -76,7 +82,7 @@ async def open_login_browser(root, config):
                 try:
                     await browser_info(http, config["cdp_endpoint"])
                     return {"status": "opened", "connected": True,
-                            "message": "专用浏览器已连接。请切换到 Chrome 或 Edge 的专用窗口，在官网手动登录。"}
+                            "message": "专用浏览器已连接。请切换到该专用浏览器窗口，在官网手动登录。"}
                 except (aiohttp.ClientError, TimeoutError, ConnectionError, ValueError):
                     await asyncio.sleep(0.25)
         return {"status": "not_connected", "connected": False,
@@ -92,7 +98,7 @@ async def open_login_browser(root, config):
     elif b"Selected local proxy is not listening" in output:
         message = "指定的本机代理未监听；未打开浏览器，也未回退直连。"
     elif b"Chrome or Edge was not found" in output:
-        message = "找不到可启动的 Chrome 或 Edge，请检查浏览器是否已安装。"
+        message = "找不到可启动的浏览器（Chrome / Edge / Chromium），请检查是否已安装。"
     else:
         message = "无法打开专用浏览器，请检查 Chrome/Edge、项目启动脚本和保存的设置；未自动安装或停止其他进程。"
     return {"status": "not_opened", "connected": False, "message": message}
@@ -148,3 +154,4 @@ async def view_job(job, *, focus=False):
                             "readonly": True, "stored": False, "sent_to_model": False}
                 finally:
                     await cdp.close()
+

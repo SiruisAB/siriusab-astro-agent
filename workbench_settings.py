@@ -16,10 +16,12 @@ PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 
 WEB_ADVISOR_URLS = {"chatgpt": "https://chatgpt.com/", "claude": "https://claude.ai/new",
                     "gemini": "https://gemini.google.com/app"}
+REASONING_EFFORTS = {"low", "high", "xhigh", "max", "ultra"}
+LEGACY_REASONING_EFFORTS = {"minimal": "low", "medium": "high"}
 DEFAULT_WEB_ADVISOR = {"enabled": False, "cdp_endpoint": "http://127.0.0.1:9222",
                        "dedicated_profile": False, "providers": ["chatgpt", "claude", "gemini"], "timeout": 180,
                        "browser_type": "dedicated", "proxy_mode": "system", "proxy_url": "",
-                       "fingerprint_proxy_confirmed": False, "auto_close_minutes": 0}
+                       "fingerprint_proxy_confirmed": False, "auto_close_minutes": 0, "browser_path": ""}
 
 
 def normalize_cdp_endpoint(value):
@@ -75,6 +77,8 @@ def web_advisor_config(value=None):
         raise ValueError("网页顾问超时须为 30 到 600 秒")
     if type(result["auto_close_minutes"]) is not int or not 0 <= result["auto_close_minutes"] <= 240:
         raise ValueError("空闲自动关闭须为 0（关闭该项）到 240 分钟")
+    if not isinstance(result["browser_path"], str) or len(result["browser_path"]) > 260:
+        raise ValueError("浏览器 exe 路径必须为不超过 260 字符的文本")
     if not isinstance(result["browser_type"], str) or result["browser_type"] not in {"dedicated", "fingerprint"}:
         raise ValueError("请选择普通专用浏览器或指纹浏览器（Chromium/CDP）")
     if not isinstance(result["proxy_mode"], str) or result["proxy_mode"] not in {"system", "direct", "custom"}:
@@ -103,6 +107,24 @@ def _text(value, field, limit=256, *, required=False):
     if required and not value:
         raise ValueError(f"请填写{field}")
     return value
+
+
+def normalize_reasoning_efforts(values, model):
+    if values is None:
+        values = ["xhigh"] if model.casefold() == "qwen3.8-27b-coder390" else []
+    if not isinstance(values, list) or len(values) > len(REASONING_EFFORTS) + 3:
+        raise ValueError("思考强度档位格式不正确")
+    normalized = []
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("思考强度档位格式不正确")
+        if value == "none":
+            continue
+        value = LEGACY_REASONING_EFFORTS.get(value, value)
+        if value not in REASONING_EFFORTS or value in normalized:
+            raise ValueError("思考强度仅支持 low、high、xhigh、max、ultra，且不能重复")
+        normalized.append(value)
+    return normalized
 
 
 class WorkbenchSettings:
@@ -143,6 +165,9 @@ class WorkbenchSettings:
         profiles = self.profiles(base, data)
         return {"revision": data["revision"], "port": data["port"], "web_advisor": web_advisor_config(data.get("web_advisor")), "models": [
             {"id": name, "label": model.get("label") or name, "model": model.get("model", ""),
+             "provider": model.get("provider") or model.get("label") or name,
+             "reasoning_efforts": normalize_reasoning_efforts(
+                 model.get("reasoning_efforts"), model.get("model", "")),
              "base_url": model.get("base_url") or "", "has_key": bool(model.get("api_key")) and not model.get("no_key", False),
              "no_key": model.get("no_key", False), "context_window": model.get("context_window"),
              "api_type": model.get("api_type", "chat_completions"),
@@ -175,6 +200,12 @@ class WorkbenchSettings:
                 raise ValueError("档案 ID 只能使用字母、数字、短横线和下划线，且不能重复")
             model = _text(entry.get("model"), "模型 ID", 256, required=True)
             label = _text(entry.get("label", name), "显示名称", 100) or name
+            provider = _text(entry.get("provider", label or name), "供应商", 100) or label or name
+            old = previous.get(name, {})
+            reasoning_efforts = normalize_reasoning_efforts(
+                entry.get("reasoning_efforts", old.get("reasoning_efforts")), model)
+            if model.casefold() == "qwen3.8-27b-coder390" and set(reasoning_efforts) - {"xhigh"}:
+                raise ValueError("该 Qwen 模型只支持 xhigh 思考强度")
             url = _text(entry.get("base_url", ""), "模型 URL", 2048)
             if url:
                 try:
@@ -188,7 +219,6 @@ class WorkbenchSettings:
                 if not valid:
                     raise ValueError("模型 URL 必须是有效的 http/https 地址，不能包含用户名、密码或查询参数")
             no_key = entry.get("no_key", False)
-            old = previous.get(name, {})
             api_type = entry.get("api_type", old.get("api_type", "chat_completions"))
             resolve_endpoint(url, api_type)
             if type(no_key) is not bool:
@@ -198,7 +228,14 @@ class WorkbenchSettings:
                 key = "not-needed"
             elif not key:
                 fallback = models.get("default") or previous.get("default", {})
+                shared = next((candidate for candidate in models.values()
+                               if candidate.get("provider") == provider and candidate.get("api_key")
+                               and not candidate.get("no_key")), None) or next(
+                    (candidate for previous_name, candidate in previous.items()
+                     if (candidate.get("provider") or candidate.get("label") or previous_name) == provider
+                     and candidate.get("api_key") and not candidate.get("no_key")), {})
                 key = (old.get("api_key") if not old.get("no_key") else None) or (
+                    shared.get("api_key") if name not in previous else None) or (
                     fallback.get("api_key") if name not in previous and not fallback.get("no_key") else None)
             if not key:
                 raise ValueError(f"模型 {name} 需要 API Key；本地免鉴权服务请勾选“无需 Key”")
@@ -208,8 +245,9 @@ class WorkbenchSettings:
             usage = entry.get("stream_usage")
             if usage is not None and type(usage) is not bool:
                 raise ValueError("流式用量统计选项格式不正确")
-            models[name] = {"label": label, "model": model, "base_url": url or None,
-                            "api_key": key, "no_key": no_key, "context_window": window, "stream_usage": usage, "api_type": api_type}
+            models[name] = {"label": label, "provider": provider, "model": model, "base_url": url or None,
+                            "api_key": key, "no_key": no_key, "context_window": window, "stream_usage": usage,
+                            "api_type": api_type, "reasoning_efforts": reasoning_efforts}
         web_value = payload.get("web_advisor", current.get("web_advisor"))
         if isinstance(web_value, dict):
             # Older workbench clients must not reset browser/proxy fields they do not know.

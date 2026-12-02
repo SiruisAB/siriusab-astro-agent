@@ -2,15 +2,22 @@
 
 import argparse
 import asyncio
+import hashlib
+import json
 import os
 import queue
+import re
 import subprocess
 import threading
 import webbrowser
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
+from time import perf_counter
+from urllib.parse import urlsplit
+from uuid import uuid4
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 from markdown_it import MarkdownIt
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
@@ -18,10 +25,11 @@ from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
 from pygments.util import ClassNotFound
 
 from chatstore import ChatHistoryChanged, ChatStore
+import browser_env
 from compact import compact_focus, compact_session
 from model_profiles import environment_model_profiles
-from workbench_settings import SettingsChanged, WorkbenchSettings
-from model_endpoints import model_identity
+from workbench_settings import SettingsChanged, WorkbenchSettings, normalize_reasoning_efforts
+from model_endpoints import model_identity, resolve_endpoint
 from runtime_loader import RUNTIME
 from hitl import normalize_interrupt, pending_interrupts, resume_values, validate_response
 from taskstore import TaskStore
@@ -35,6 +43,8 @@ from web_advisor import WebAdvisorStore
 from web_browser_controls import connection_status, open_login_browser, view_job
 from turn_control import TurnControl, TurnStopped
 from experiment_store import ExperimentStore, ExperimentChanged, digest as experiment_digest, encoded as experiment_json
+from workspace_projects import WorkspaceProjects
+from approval_policy import APPROVAL_MODES
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "workbench_ui"
@@ -84,6 +94,11 @@ TEXT_EXTENSIONS = {
     ".yaml", ".yml",
 }
 ATTACH_EXTENSIONS = TEXT_EXTENSIONS | {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx", ".xlsx", ".pptx"}
+ATTACH_MAX_BYTES = 12 * 1024 * 1024
+ATTACH_TOTAL_BYTES = 32 * 1024 * 1024
+ATTACH_LIMIT = 8
+UPLOAD_PREFIX = "@upload/"
+ADVISOR_IDLE_TASK_KEY = web.AppKey("advisor_idle_task", asyncio.Task)
 
 
 class TurnDisconnected(Exception):
@@ -104,6 +119,21 @@ class LiveTurn:
         self.answer_parts = []
         self.draft_parts = []
         self.explicit_stop = False
+        self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.started_clock = perf_counter()
+        self.latest_usage = {}
+        self.reply_details = None
+
+    def message_details(self, *, reply=False):
+        if not reply:
+            return {"timestamp": self.started_at}
+        if self.reply_details is None:
+            self.reply_details = {
+                "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "elapsed_seconds": round(perf_counter() - self.started_clock, 3),
+                "usage": dict(self.latest_usage),
+            }
+        return dict(self.reply_details)
 
     def _prepare_files(self, request):
         for action in request.get("actions", []):
@@ -134,6 +164,10 @@ class LiveTurn:
     def emit(self, kind, **payload):
         if self.closed.is_set():
             raise TurnDisconnected
+        if kind == "usage":
+            self.latest_usage = dict(payload)
+        elif kind in {"done", "stopped", "error"}:
+            payload.setdefault("details", self.message_details(reply=True))
         if kind in {"delta", "draft"}:
             self.control.check()
             (self.answer_parts if kind == "delta" else self.draft_parts).append(payload["text"])
@@ -159,6 +193,14 @@ class LiveTurn:
         if merged_text:
             batch[-1]["text"] = "".join(merged_text)
         return batch
+
+    def review_chat_tool(self, name, args):
+        from types import SimpleNamespace
+        import uuid
+        identifier = uuid.uuid4().hex
+        item = SimpleNamespace(id=identifier, value={"action_requests": [{"name": name, "args": args}],
+                               "review_configs": [{"allowed_decisions": ["approve", "edit", "reject"]}]})
+        return self.review_interrupts([item])[identifier]["decisions"][0]
 
     def review_interrupts(self, items):
         requests = [normalize_interrupt(item, index) for index, item in enumerate(items)]
@@ -279,16 +321,69 @@ def _workspace_path(root, relative):
     return resolved
 
 
+def _attachment_filename(name):
+    if (not name or len(name.encode("utf-8")) > 240 or name != name.strip(" .")
+            or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
+            or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)",
+                            name.partition(".")[0].rstrip())
+            or not _visible((name,))
+            or Path(name).suffix.lower() not in ATTACH_EXTENSIONS):
+        raise ValueError("不支持此附件名称或格式")
+    return name
+
+
+def _upload_dir(root):
+    folder = root / ".workbench" / "attachments"
+    if folder.resolve() != folder:
+        raise ValueError("附件暂存目录不可用")
+    return folder
+
+
+def _turn_attachments(root, requested, mode, resuming):
+    if (not isinstance(requested, list) or len(requested) > ATTACH_LIMIT
+            or any(not isinstance(item, str) or not item or len(item) > 4096 for item in requested)
+            or (requested and (resuming or mode not in {"agent", "chat"}))):
+        raise ValueError("仅 Agent 和 Chat 的新消息支持附件，每轮最多 8 个")
+    attachments, total = [], 0
+    for item in dict.fromkeys(requested):
+        if item.startswith(UPLOAD_PREFIX):
+            identifier, separator, name = item[len(UPLOAD_PREFIX):].partition("/")
+            if not separator or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+                raise ValueError("附件标识无效")
+            path = _upload_dir(root) / identifier / _attachment_filename(name)
+            if path.resolve() != path:
+                raise ValueError("附件暂存路径不可用")
+        else:
+            path = _workspace_path(root, item)
+        try:
+            if not path.is_file() or path.suffix.lower() not in ATTACH_EXTENSIONS:
+                raise ValueError("附件不存在或格式不支持")
+            size = path.stat().st_size
+        except OSError as exc:
+            raise ValueError("无法读取该附件") from exc
+        total += size
+        if not size or size > ATTACH_MAX_BYTES or total > ATTACH_TOTAL_BYTES:
+            raise ValueError("附件不得为空；单个最多 12 MiB，每轮合计最多 32 MiB")
+        attachments.append(str(path))
+    return attachments
+
+
 def _message(message):
     from langchain_core.messages import HumanMessage
 
     text = str(message.content)
+    details = message.additional_kwargs.get("workbench", {})
+    details = details if isinstance(details, dict) else {}
     if isinstance(message, HumanMessage):
-        return {"role": "user", "text": text}
-    return {"role": "assistant", "html": MARKDOWN.render(text or "（空回复）")}
+        return {"role": "user", "text": text, "details": details}
+    text = text or "（空回复）"
+    return {"role": "assistant", "markdown": text, "html": MARKDOWN.render(text), "details": details}
 
 
 def _execute_turn(turn, store, sid, mode, profile_name, profile, question, attachments, tasks=None, resume=False, knowledge=None):
+    turn.control.project_dir = tasks.root if tasks else Path(store._path).parent
+    turn.control.approval_mode = profile.get("_approval_mode", "default")
+    turn.control.review_tool = turn.review_chat_tool
     with turn.control.activate():
         try:
             return _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, attachments, tasks, resume, knowledge)
@@ -318,6 +413,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
     user_replies = []
     initial_history_count = None
     trace = []
+    history_question = question
     try:
         RUNTIME.wait_until_ready()
         turn.control.check()
@@ -351,7 +447,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
         else:
             context, prefix, memory_token = history, 0, None
         sid = sid or store.create_session()
-        turn.emit("session", id=sid)
+        turn.emit("session", id=sid, details=turn.message_details())
         on_answer = lambda delta: turn.emit("delta", text=delta)
         if mode == "chat":
             ctx = {
@@ -367,6 +463,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 "selected_skills": profile.get("_skills", []),
                 "on_skill": lambda event: turn.emit("skill", **event),
                 "retrieval_budget": min(6000, limit // 4) if limit else 6000,
+                "message_metadata": lambda role: turn.message_details(reply=role == "ai"),
                 "on_retrieval": lambda data: turn.emit("retrieval", references=data["references"], engine=data["engine"],
                                                        knowledge_count=data["knowledge_count"], warnings=data["warnings"]),
             }
@@ -376,6 +473,15 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
             )
         else:
             tasks = tasks or TaskStore(ROOT)
+            agent_question = question
+            if attachments and not resume:
+                from main import _compose_question, _history_note
+
+                turn.emit("status", text="正在读取本轮附件…")
+                agent_question = _compose_question(question, attachments, profile_name=profile_name,
+                                                   allow_sandbox=False)
+                history_question = _history_note(question, attachments)
+                turn.control.check()
             with tasks.execution_lock(), tasks.checkpoint() as checkpointer:
                 if resume:
                     record = tasks.get(mode, sid)
@@ -392,14 +498,16 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                         context = [*context, retrieval_message(retrieved["text"])]
                         turn.emit("retrieval", references=retrieved["references"], engine=retrieved["engine"],
                                   knowledge_count=retrieved["knowledge_count"], warnings=retrieved["warnings"])
-                    identity = model_identity(profile)
+                    identity = {**model_identity(profile), "approval_mode": profile.get("_approval_mode", "default")}
                     if profile.get("_skills"):
                         identity["skills"] = profile["_skills"]
-                    if profile["model"].casefold() == "qwen3.8-27b-coder390":
+                    reasoning_efforts = normalize_reasoning_efforts(
+                        profile.get("reasoning_efforts"), profile["model"])
+                    if reasoning_efforts:
                         identity["reasoning_effort"] = profile.get("reasoning_effort") or "none"
                     record = tasks.start(mode, sid, question, profile_name,
                                          identity, len(history) + 1)
-                    store.replace_messages(sid, [*history, HumanMessage(content=question)],
+                    store.replace_messages(sid, [*history, HumanMessage(content=history_question, additional_kwargs={"workbench": turn.message_details()})],
                                            first_question=question, expected_count=len(history), expected_token=memory_token)
                 agent, config = build_agent(model, mode, checkpointer=checkpointer, root_dir=tasks.root,
                                             on_subagent=lambda event: turn.emit("subagent", **event),
@@ -407,7 +515,8 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                                             on_skill=lambda event: turn.emit("skill", **event),
                                             on_web_advisor=lambda event: turn.emit("web_advisor", **event),
                                             cancelled=lambda: turn.closed.is_set() or turn.control.stopped.is_set(), turn_control=turn.control,
-                                            on_experiment=lambda event: turn.emit("experiment", **event))
+                                            on_experiment=lambda event: turn.emit("experiment", **event),
+                                            approval_mode=profile.get("_approval_mode", "default"))
                 turn.root_dir = tasks.root
                 config["configurable"]["thread_id"] = record["thread_id"]
                 config["configurable"].update({"conversation_id": sid, "memory_db": store._path,
@@ -418,7 +527,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 turn.before_resume = lambda: tasks.update(mode, sid, record["run_id"], "running")
                 try:
                     answer, thinking = run_agent_turn(
-                        agent, config, None if resume else [*context, HumanMessage(content=question)],
+                        agent, config, None if resume else [*context, HumanMessage(content=agent_question)],
                         on_answer=on_answer, on_interrupts=turn.review_interrupts,
                         on_tool=lambda message: turn.emit("tool", name=message.name or "工具", status=message.status),
                         turn_control=turn.control,
@@ -433,10 +542,13 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 user_replies = [message.content for message in replies]
                 history = store.load_messages(sid)
                 turn.control.check()
-                store.replace_messages(sid, [*history, *_new_supplements(history, trace, turn.control), *replies, AIMessage(content=answer)], expected_count=record["expected_count"])
+                store.replace_messages(sid, [*history, *_new_supplements(history, trace, turn.control), *replies,
+                                            AIMessage(content=answer, additional_kwargs={"workbench": turn.message_details(reply=True)})],
+                                       expected_count=record["expected_count"])
                 tasks.update(mode, sid, record["run_id"], "complete")
         turn.control.check()
-        turn.emit("done", html=MARKDOWN.render(answer or "（空回复）"), thinking=thinking, user_replies=user_replies)
+        answer = answer or "（空回复）"
+        turn.emit("done", markdown=answer, html=MARKDOWN.render(answer), thinking=thinking, user_replies=user_replies)
     except (TurnStopped, TurnDisconnected):
         # Do not roll back completed tools or auto-resume abandoned approvals.
         current_record = tasks.get(mode, sid) if record and tasks else None
@@ -447,14 +559,14 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 saved = store.load_messages(sid)
                 chat_already_saved = mode == "chat" and initial_history_count is not None and len(saved) > initial_history_count
                 if not chat_already_saved and (mode == "chat" or record is None):
-                    saved = [*saved, HumanMessage(content=question)]
+                    saved = [*saved, HumanMessage(content=history_question, additional_kwargs={"workbench": turn.message_details()})]
                 note = ("[用户已停止本轮；" if turn.explicit_stop else "[连接已中断，本轮未完成；") + "以下为未完成内容，不是最终答案。已执行操作不会自动撤销。]"
                 partial = "".join(turn.answer_parts)
                 if partial: note += "\n" + partial
                 with turn.control.lock:
-                    pending_messages = [HumanMessage(content="[中止时尚未应用的补充指令]\n" + item["text"], additional_kwargs={"user_supplement":True, "unapplied":True}) for item in turn.control.pending]
+                    pending_messages = [HumanMessage(content="[中止时尚未应用的补充指令]\n" + item["text"], additional_kwargs={"user_supplement":True, "unapplied":True, "workbench": {"timestamp": item["timestamp"]}}) for item in turn.control.pending]
                 applied = [] if chat_already_saved else _new_supplements(saved, trace, turn.control)
-                store.replace_messages(sid, [*saved, *applied, AIMessage(content=note, additional_kwargs={"interrupted":True}), *pending_messages], expected_count=len(store.load_messages(sid)))
+                store.replace_messages(sid, [*saved, *applied, AIMessage(content=note, additional_kwargs={"interrupted":True, "workbench": turn.message_details(reply=True)}), *pending_messages], expected_count=len(store.load_messages(sid)))
                 if turn.draft_parts:
                     store.archive_messages(sid, [AIMessage(content="".join(turn.draft_parts), additional_kwargs={"interrupted":True})], kind="interrupted_draft")
         if record and not preserve_waiting:
@@ -473,7 +585,8 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
             with suppress(Exception):
                 # Validation failures may leave a real interrupt pending and recoverable.
                 with tasks.checkpoint() as saver:
-                    restored, cfg = build_agent(model, mode, checkpointer=saver, root_dir=tasks.root)
+                    restored, cfg = build_agent(model, mode, checkpointer=saver, root_dir=tasks.root,
+                                               approval_mode=profile.get("_approval_mode", "default"))
                     cfg["configurable"]["thread_id"] = record["thread_id"]
                     pending = pending_interrupts(restored.get_state(cfg))
             with suppress(Exception):
@@ -482,7 +595,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
             if not pending:
                 with suppress(Exception):
                     saved = store.load_messages(sid)
-                    store.replace_messages(sid, [*saved, *_new_supplements(saved, trace, turn.control), AIMessage(content=f"本轮任务未完成：{error}")],
+                    store.replace_messages(sid, [*saved, *_new_supplements(saved, trace, turn.control), AIMessage(content=f"本轮任务未完成：{error}", additional_kwargs={"workbench": turn.message_details(reply=True)})],
                                            expected_count=record["expected_count"])
         with suppress(TurnDisconnected):
             turn.emit("error", text=error or type(exc).__name__)
@@ -571,11 +684,36 @@ async def _advisor_autoclose(root):
         await autoclose_loop(root)
 
 
-def create_app(root=ROOT, profiles=None, *, warmup=True):
+def _source_revision():
+    files = ("workspace.py", "workspace_projects.py", "chatstore.py", "approval_policy.py", "turn_control.py",
+             "main.py", "tools.py", "workbench_usage.py", "workbench_settings.py")
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update((ROOT / name).read_bytes())
+    return digest.hexdigest()
+
+
+_SOURCE_REVISION = _source_revision()
+
+
+def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     root = Path(root).resolve(strict=True)
-    base_profiles = environment_model_profiles() if profiles is None else profiles
+    base_profiles = dict(environment_model_profiles() if profiles is None else profiles)
     settings = WorkbenchSettings(root)
     profiles = settings.profiles(base_profiles)
+    owns_hub = project_hub is None
+    project_hub = project_hub or WorkspaceProjects(root, base_profiles=base_profiles)
+    is_primary = root == project_hub.root
+    if not is_primary:
+        def refresh_inherited(new_base):
+            base_profiles.clear()
+            base_profiles.update(new_base)
+            profiles.clear()
+            profiles.update(settings.profiles(base_profiles))
+        project_hub.refreshers[project_hub.identifier(root)] = refresh_inherited
+    else:
+        refresh_inherited = None
+    source_revision = _SOURCE_REVISION
     state_dir = root / ".workbench"
     state_dir.mkdir(exist_ok=True)
     stores = {mode: ChatStore(root / "sessions.db" if mode == "chat" else state_dir / f"{mode}.db") for mode in MODES}
@@ -688,12 +826,38 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
     @routes.get("/api/health")
     async def health(request):
         return web.json_response({"service": "astro-agent-workbench", "protocol": 2,
-                                  "workspace": str(root), "engine": RUNTIME.snapshot()})
+                                  "workspace": str(root), "engine": RUNTIME.snapshot(),
+                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments"],
+                                  "pid": os.getpid(), "source_changed": _source_revision() != source_revision})
+
+    @routes.get("/api/projects")
+    async def project_list(request):
+        project_hub.bind(root, request.url.port, refresh_inherited)
+        return web.json_response(await asyncio.to_thread(project_hub.catalog, root))
+
+    @routes.post("/api/projects/open")
+    async def open_project(request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict) or set(payload) not in ({"id"}, {"path"}):
+                raise ValueError("请选择一个项目文件夹")
+            if running.locked():
+                raise SettingsChanged("请先结束当前任务，再切换项目")
+            project = await asyncio.to_thread(project_hub.get, payload["id"]) if "id" in payload else await asyncio.to_thread(project_hub.register, payload["path"])
+            project_hub.bind(root, request.url.port, refresh_inherited)
+            hub_base = project_hub.base_profiles if project_hub.base_profiles is not None else base_profiles
+            inherited = WorkbenchSettings(project_hub.root).profiles(hub_base)
+            return web.json_response(await project_hub.open(project, create_app, inherited))
+        except SettingsChanged as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        except (LookupError, ValueError, OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
 
     @routes.get("/api/settings")
     async def read_settings(request):
         result = await asyncio.to_thread(settings.public, base_profiles)
         result["current_port"] = request.url.port
+        result["is_primary_project"] = is_primary
         return web.json_response(result)
 
     @routes.get("/api/web-advisors/browser")
@@ -790,7 +954,8 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 profiles.update(updated)
             result = settings.public(base_profiles, data)
             result["current_port"] = request.url.port
-            result["restart_required"] = data["port"] != request.url.port
+            result["is_primary_project"] = is_primary
+            result["restart_required"] = is_primary and (data["port"] != request.url.port)
             return web.json_response(result)
         except SettingsChanged as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
@@ -799,19 +964,123 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
         except OSError as exc:
             raise web.HTTPInternalServerError(text="无法保存本地设置，请检查工作区的写入权限。") from exc
 
+    @routes.post("/api/models/discover")
+    async def discover_models(request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict) or set(payload) - {
+                "profile_id", "provider", "base_url", "api_type", "api_key", "no_key"
+            }:
+                raise ValueError("供应商测试请求格式不正确")
+            profile_id = payload.get("profile_id")
+            provider = payload.get("provider")
+            if not isinstance(profile_id, str) or not isinstance(provider, str):
+                raise ValueError("请先选择供应商模型档案")
+            profile_id = profile_id.strip()
+            provider = provider.strip()
+            profile = profiles.get(profile_id)
+            if not profile:
+                profile = next((item for name, item in profiles.items()
+                                if (item.get("provider") or item.get("label") or name) == provider), None)
+            profile = profile or {}
+            base_url = payload.get("base_url", profile.get("base_url") or "")
+            api_type = payload.get("api_type", profile.get("api_type", "chat_completions"))
+            if (not isinstance(base_url, str) or len(base_url) > 2048
+                    or any(char.isspace() for char in base_url)):
+                raise ValueError("供应商 URL 格式不正确")
+            if base_url:
+                parsed = urlsplit(base_url)
+                try:
+                    _ = parsed.port
+                except ValueError:
+                    raise ValueError("供应商 URL 格式不正确") from None
+                if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
+                        or parsed.password or parsed.query or parsed.fragment):
+                    raise ValueError("供应商 URL 必须是无凭据、查询参数或片段的 HTTP/HTTPS 地址")
+            no_key = payload.get("no_key", profile.get("no_key", False))
+            if type(no_key) is not bool:
+                raise ValueError("无需 Key 选项格式不正确")
+            api_key = payload.get("api_key", "")
+            if not isinstance(api_key, str) or len(api_key) > 8192:
+                raise ValueError("API Key 格式不正确")
+            api_key = api_key.strip() or profile.get("api_key")
+            if not no_key and not api_key:
+                raise ValueError("请先填写或保存该供应商的 API Key")
+            endpoint = resolve_endpoint(base_url or None, api_type)
+            api_base = endpoint["base_url"] or "https://api.openai.com/v1"
+            models_url = api_base.rstrip("/") + "/models"
+            headers = {} if no_key else {"Authorization": f"Bearer {api_key}"}
+            timeout = ClientTimeout(total=15, connect=5)
+            async with ClientSession(timeout=timeout, trust_env=True) as client:
+                async with client.get(models_url, headers=headers, allow_redirects=False) as response:
+                    if response.status < 200 or response.status >= 300:
+                        raise ValueError(f"供应商连接失败，HTTP {response.status}")
+                    body = await response.content.read(2 * 1024 * 1024 + 1)
+                    if len(body) > 2 * 1024 * 1024:
+                        raise ValueError("供应商模型目录超过 2 MiB，已停止读取")
+                    try:
+                        catalog = json.loads(body)
+                    except (UnicodeError, json.JSONDecodeError):
+                        raise ValueError("供应商返回的模型目录不是有效 JSON") from None
+            entries = catalog.get("data") if isinstance(catalog, dict) else catalog
+            if not isinstance(entries, list):
+                raise ValueError("供应商响应缺少模型列表 data")
+            model_ids = sorted({entry["id"].strip() for entry in entries
+                                if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                                and entry["id"].strip() and len(entry["id"]) <= 256})[:500]
+            if not model_ids:
+                raise ValueError("连接成功，但供应商没有返回可用模型 ID")
+            return web.json_response({"ok": True, "provider": provider, "profile_id": profile_id,
+                                      "models": [{"id": model_id} for model_id in model_ids]})
+        except (ValueError, TypeError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except (ClientError, asyncio.TimeoutError, OSError) as exc:
+            raise web.HTTPBadGateway(text=f"供应商连接失败：{type(exc).__name__}") from exc
+
     @routes.get("/api/state")
     async def state(request):
         mode = read_mode(request)
-        sessions = await asyncio.to_thread(stores[mode].list_sessions)
+        sessions = await asyncio.to_thread(stores[mode].list_sessions, include_archived=request.query.get("archived") == "all")
         pending = await asyncio.to_thread(tasks.active, mode)
         for item in sessions:
             item["pending"] = item["id"] in pending
         return web.json_response({
-            "profiles": [{"id": name, "model": profile["model"], **({"label": profile["label"]} if profile.get("label") else {})}
+            "profiles": [{"id": name, "model": profile["model"],
+                          "provider": profile.get("provider") or profile.get("label") or name,
+                          "reasoning_efforts": normalize_reasoning_efforts(
+                              profile.get("reasoning_efforts"), profile["model"]),
+                          **({"label": profile["label"]} if profile.get("label") else {})}
                          for name, profile in profiles.items()],
             "sessions": sessions,
             "workspace": root.name,
+            "workspace_path": str(root),
+            "projects": await asyncio.to_thread(project_hub.catalog, root),
         })
+
+    @routes.post("/api/sessions/{sid}/archive")
+    async def archive_session(request):
+        mode, sid = read_mode(request), request.match_info["sid"]
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) != {"archived"} or type(data["archived"]) is not bool:
+                raise ValueError("归档状态格式无效")
+            if running.locked():
+                raise SettingsChanged("请先结束当前任务，再归档会话")
+            def change_archive():
+                with tasks.execution_lock():
+                    record = tasks.get(mode, sid)
+                    if record and record["status"] in {"running", "waiting"}:
+                        raise SettingsChanged("请先完成或放弃待处理任务，再归档会话")
+                    stores[mode].archive_session(sid, data["archived"])
+            async with running:
+                await asyncio.to_thread(change_archive)
+            return web.json_response({"id": sid, "archived": data["archived"]})
+        except SettingsChanged as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        except LookupError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
 
     @routes.get("/api/sessions/{sid}")
     async def session(request):
@@ -1116,6 +1385,43 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 info["html"] = await asyncio.to_thread(_highlight, info["text"], filename=path.name)
         return web.json_response(info)
 
+    @routes.post("/api/attachments")
+    async def upload_attachment(request):
+        if request.content_type != "application/octet-stream":
+            raise web.HTTPBadRequest(text="附件需要以文件内容上传")
+        try:
+            name = _attachment_filename(request.query.get("name", ""))
+            if request.content_length is not None and request.content_length > ATTACH_MAX_BYTES:
+                raise ValueError("单个附件不得超过 12 MiB")
+            folder = _upload_dir(root)
+            folder.mkdir(exist_ok=True)
+            identifier = uuid4().hex
+            target = folder / identifier
+            target.mkdir()
+            path = target / name
+            complete = False
+            size = 0
+            try:
+                with path.open("xb") as sink:
+                    async for part in request.content.iter_chunked(64 * 1024):
+                        size += len(part)
+                        if size > ATTACH_MAX_BYTES:
+                            raise ValueError("单个附件不得超过 12 MiB")
+                        sink.write(part)
+                if not size:
+                    raise ValueError("附件不能为空文件")
+                complete = True
+            finally:
+                if not complete:
+                    with suppress(OSError):
+                        path.unlink()
+                    with suppress(OSError):
+                        target.rmdir()
+            return web.json_response({"path": f"{UPLOAD_PREFIX}{identifier}/{name}", "size": size}, status=201)
+        except (OSError, RuntimeError, ValueError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "无法在当前项目暂存附件"
+            raise web.HTTPBadRequest(text=message) from exc
+
     @routes.get("/api/run")
     async def run(request):
         socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2 * 1024 * 1024)
@@ -1131,11 +1437,13 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 raise ValueError("未知模式")
             if not isinstance(name, str) or name not in profiles:
                 raise ValueError("请先在 .env 配置模型档案和 API_KEY")
-            if not resuming and (not isinstance(question, str) or not question.strip() or len(question) > 48_000):
+            if not resuming and (not isinstance(question, str) or len(question) > 48_000):
                 raise ValueError("请输入 1 至 48000 字符的问题")
             store = stores[mode]
             if sid is not None and (not isinstance(sid, str) or not store.get_title(sid)):
                 raise ValueError("会话不存在")
+            if sid and store.is_archived(sid):
+                raise ValueError("请先恢复已归档会话，再发送消息")
             active = tasks.get(mode, sid) if sid else None
             if resuming:
                 if not active or active["status"] != "waiting" or mode == "chat":
@@ -1146,16 +1454,13 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 question = active["question"]
             elif active and active["status"] in {"waiting", "running"}:
                 raise ValueError("请先继续审批或放弃本轮任务，再发送新消息。")
-            requested = data.get("attachments", [])
-            if (not isinstance(requested, list) or len(requested) > 8 or
-                    any(not isinstance(item, str) for item in requested) or (requested and mode != "chat")):
-                raise ValueError("仅 Chat 支持附件，每轮最多 8 个")
-            attachments = []
-            for item in requested:
-                path = _workspace_path(root, item)
-                if not path.is_file() or path.suffix.lower() not in ATTACH_EXTENSIONS:
-                    raise ValueError("附件格式不支持")
-                attachments.append(str(path))
+            attachments = await asyncio.to_thread(_turn_attachments, root, data.get("attachments", []), mode, resuming)
+            if not resuming and not question.strip():
+                if mode != "agent" or not attachments:
+                    raise ValueError("请输入 1 至 48000 字符的问题")
+                question = "请分析这些附件。"
+            if attachments and compact_focus(question) is not None:
+                raise ValueError("压缩上下文指令不能带附件，请先移除附件")
             if resuming:
                 for _ in range(20):
                     if not running.locked():
@@ -1167,6 +1472,12 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 if name not in profiles:
                     raise ValueError("模型配置已更新，请重新选择模型。")
                 profile = dict(profiles[name])
+                approval_mode = active["model"].get("approval_mode", "default") if resuming else data.get("approval_mode", "default")
+                if not isinstance(approval_mode, str) or approval_mode not in APPROVAL_MODES:
+                    raise ValueError("未知审批模式")
+                if resuming and data.get("approval_mode", approval_mode) != approval_mode:
+                    raise ValueError("待恢复任务沿用原审批模式")
+                profile["_approval_mode"] = approval_mode
                 chosen = data.get("skills", [])
                 if chosen and resuming:
                     raise ValueError("待恢复任务沿用原技能快照，不能在恢复请求中替换")
@@ -1181,11 +1492,13 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
                 profile["_skills"] = active["model"].get("skills", []) if resuming else chosen
                 effort = data.get("reasoning_effort")
                 qwen = profile["model"].casefold() == "qwen3.8-27b-coder390"
-                if effort is not None and (not qwen or effort not in ("none", "xhigh") or resuming):
-                    raise ValueError("本轮推理强度仅支持 Qwen 的 none/xhigh；待恢复任务沿用原请求")
-                if qwen:
+                reasoning_efforts = normalize_reasoning_efforts(
+                    profile.get("reasoning_efforts"), profile["model"])
+                if effort is not None and (effort not in ["none", *reasoning_efforts] or resuming):
+                    raise ValueError("所选模型不支持该思考强度；待恢复任务沿用原请求")
+                if reasoning_efforts:
                     profile["reasoning_effort"] = ((active["model"].get("reasoning_effort") or "none") if resuming else (effort or "none"))
-                    if compact_focus(question) is not None:
+                    if qwen and compact_focus(question) is not None:
                         profile["reasoning_effort"] = "none"
                 if sid is None:
                     sid = await asyncio.to_thread(store.create_session, question)
@@ -1203,11 +1516,15 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
     app.add_routes(routes)
     app.router.add_static("/ui/", ASSETS, show_index=False)
     app.on_response_prepare.append(_set_headers)
+    if owns_hub:
+        async def close_projects(_app):
+            await project_hub.close()
+        app.on_cleanup.append(close_projects)
 
     async def advisor_idle(_app):
         """网页顾问专用浏览器空闲自动关闭（设置项为 0 时不生效）。"""
         task = asyncio.create_task(_advisor_autoclose(root))
-        _app["advisor_idle_task"] = task
+        _app[ADVISOR_IDLE_TASK_KEY] = task
 
         async def stop(_):
             task.cancel()
@@ -1224,14 +1541,31 @@ def create_app(root=ROOT, profiles=None, *, warmup=True):
     return app
 
 
-def _open_window(url):
-    edge = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe"
-    if os.name == "nt" and edge.is_file():
+def _open_window(url, root=ROOT):
+    """用本项目的浏览器内核打开工作台窗口，按屏幕等比缩放并居中。
+
+    浏览器由 browser_env.resolve() 统一解析：优先 ASTRO_APP_BROWSER 环境变量、
+    其次设置里的 browser_path，否则按「小内核优先」自动查找（便携 Chromium →
+    Thorium → Chromium → Edge → Chrome）。工作台窗口与网页顾问共用这同一个选择。
+
+    必须使用独立的 user-data-dir：复用用户默认 profile 时，Edge 会把命令
+    交给已在运行的浏览器进程，--window-size / --window-position 被忽略，
+    窗口会恢复成上次保存的任意尺寸和位置（实测 1920x1080 屏上得到
+    10,10,945x1012，完全不居中）。独立 profile 下这两个参数精确生效。
+    """
+    browser = browser_env.resolve(root) if os.name == "nt" else None
+    if browser is not None:
         try:
             from window_geometry import launch_bounds
             x, y, width, height = launch_bounds()
-            subprocess.Popen([str(edge), f"--app={url}",
-                              f"--window-size={width},{height}", f"--window-position={x},{y}"])
+            profile = Path(root) / ".workbench" / "workbench-window-profile"
+            profile.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen([browser, f"--app={url}",
+                              f"--window-size={width},{height}", f"--window-position={x},{y}",
+                              f"--user-data-dir={profile}",
+                              "--no-first-run", "--no-default-browser-check",
+                              "--disable-extensions", "--disable-component-update",
+                              "--disable-background-networking"])
             return
         except OSError:
             pass

@@ -1,0 +1,27 @@
+[package]
+name = "astro-agent-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "astro-agent-workbench"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts"] }
+egui_commonmark = { version = "0.26.0", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
+egui_extras = { version = "0.37.0", default-features = false, features = ["syntect"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+[patch.crates-io]
+egui_commonmark = { path = "vendor/egui_commonmark" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

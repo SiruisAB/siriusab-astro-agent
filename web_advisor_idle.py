@@ -55,7 +55,8 @@ def _alive_pid(pid, exe_name):
 def recorded_browser(root):
     """返回启动器记录的浏览器信息；不存在、格式不符或进程已退出时返回 None。"""
     try:
-        data = json.loads((Path(root) / MARKER).read_text(encoding="utf-8"))
+        # PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM，utf-8-sig 两种都能读。
+        data = json.loads((Path(root) / MARKER).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -122,8 +123,19 @@ async def maybe_close(root, state):
         state.pop("since", None)
         return None
     last = await asyncio.to_thread(store.last_activity)
+    try:
+        started = float(record.get("started") or 0)
+    except (TypeError, ValueError):
+        started = 0.0
+    # 起点取「最近任务活动」与「浏览器启动时刻」的较晚者：刚启动的浏览器
+    # 不会因为上一次任务在几天前就被立刻判为空闲。
+    base = max(last, started)
     now = time.time()
-    since = max(state.get("since") or now, last)
+    previous = state.get("since")
+    if previous is None:
+        since = base or now
+    else:
+        since = max(previous, base)
     state["since"] = since
     if now - since < minutes * 60:
         return None
@@ -144,4 +156,5 @@ async def autoclose_loop(root, interval=30):
         except Exception:
             continue
         if result:
-            print(f"[网页顾问] 空闲 {result['minutes']} 分钟，已关闭专用浏览器（{result['how']}）")
+            print(f"[网页顾问] 空闲 {result['minutes']} 分钟，已关闭专用浏览器（{result['how']}）",
+                  flush=True)

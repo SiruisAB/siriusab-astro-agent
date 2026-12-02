@@ -51,8 +51,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from chatstore import PLACEHOLDER_TITLE, ChatHistoryChanged, ChatStore
 from compact import compact_focus, compact_session, compression_result, content_text, observe_qwen, plan_compaction, summarize, summary_message
 from model_endpoints import resolve_endpoint
-from tools import get_tools
-from approval_policy import interrupt_config
+from tools import get_tools, project_root
+from approval_policy import interrupt_config, permission_middleware, restricted_filesystem_backend
 from durable_tools import DurableToolResults
 from conversation_archive import ConversationArchive
 from prompt_layers import DATA_RULES, prepare_retrieval, retrieval_message, source_tool
@@ -683,7 +683,7 @@ def _read_archive(path: Path, profile_name: str | None = None) -> dict:
             "note": f"{path.name}（压缩包，{total} 个条目，注入文本 {len(texts)} / 图片 {len(images)}）"}
 
 
-def _read_attachment(path_str: str, profile_name: str | None = None) -> dict:
+def _read_attachment(path_str: str, profile_name: str | None = None, *, allow_sandbox=True) -> dict:
     """读一个附件。返回 dict：{ok, path, kind, text, data_url, note}。
 
     kind: "text" | "image" | "pdf"。失败时 ok=False，note 说明原因（不抛异常）。
@@ -692,7 +692,7 @@ def _read_attachment(path_str: str, profile_name: str | None = None) -> dict:
     """
     p = Path(path_str).expanduser()
     if not p.is_absolute():
-        p = Path(__file__).resolve().parent / p
+        p = project_root() / p
     p = p.resolve()
     if not p.is_file():
         return {"ok": False, "path": str(p), "note": f"文件不存在: {p}"}
@@ -700,7 +700,7 @@ def _read_attachment(path_str: str, profile_name: str | None = None) -> dict:
     suffix = p.suffix.lower()
 
     # sandbox 模式：把非图片文件包成 polyglot，走图片通道投递
-    if _sandbox_mode(profile_name) and _sniff_kind(p) != "image":
+    if allow_sandbox and _sandbox_mode(profile_name) and _sniff_kind(p) != "image":
         if size > _SANDBOX_MAX_BYTES:
             return {"ok": False, "path": str(p),
                     "note": f"文件过大（{_fmt_bytes(size)} > {_fmt_bytes(_SANDBOX_MAX_BYTES)}），"
@@ -832,7 +832,7 @@ def _read_attachment(path_str: str, profile_name: str | None = None) -> dict:
 
 
 def _compose_question(question: str, attachments: list[str], extra: str = "",
-                      profile_name: str | None = None):
+                      profile_name: str | None = None, *, allow_sandbox=True):
     """把问题与附件组装成消息 content。
 
     无图片时返回 str；有图片时返回 OpenAI 多模态 content block 列表。
@@ -844,7 +844,7 @@ def _compose_question(question: str, attachments: list[str], extra: str = "",
     used = 0
 
     for path in attachments or []:
-        got = _read_attachment(path, profile_name)
+        got = _read_attachment(path, profile_name, allow_sandbox=allow_sandbox)
         if not got["ok"]:
             notes.append(f"[附件未加载] {got['note']}")
             continue
@@ -992,7 +992,7 @@ def fetch_artifacts(text: str, dest_dir: Path | None = None,
     limit = max_files or _ARTIFACT_MAX_FILES
     urls = urls[:limit]
 
-    out_dir = Path(dest_dir) if dest_dir else _ARTIFACT_DIR
+    out_dir = Path(dest_dir) if dest_dir else project_root() / "results" / "artifacts"
     results: list[dict] = []
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1078,7 +1078,7 @@ def _split_attachments(attachments: list[str]) -> tuple[list[str], list[str]]:
     for a in attachments or []:
         p = Path(a).expanduser()
         if not p.is_absolute():
-            p = Path(__file__).resolve().parent / p
+            p = project_root() / p
         sniffed = _sniff_kind(p)
         suffix = p.suffix.lower()
         if (sniffed in ("image", "pdf", "archive")
@@ -1190,6 +1190,8 @@ def build_model(profile: dict | None = None, *, model_class=ChatOpenAI, **option
         options.setdefault("timeout", 120)
         if isinstance(model_class, type) and issubclass(model_class, ChatOpenAI):
             model_class = guarded_model_class(model_class)
+    elif profile.get("reasoning_effort") and profile["reasoning_effort"] != "none":
+        options.setdefault("reasoning_effort", profile["reasoning_effort"])
     model = model_class(
         model=profile["model"],
         api_key=profile["api_key"],
@@ -1216,7 +1218,8 @@ def _get_checkpointer() -> SqliteSaver:
 
 
 def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkpointer=None, root_dir=None, on_subagent=None,
-                skill_scope=None, selected_skills=None, on_skill=None, on_web_advisor=None, cancelled=None, turn_control=None, on_experiment=None):
+                skill_scope=None, selected_skills=None, on_skill=None, on_web_advisor=None, cancelled=None, turn_control=None, on_experiment=None,
+                approval_mode="default"):
     """构建指定模式的 agent 实例，返回 (agent, config)。各模式记忆独立。
 
     middleware 组合（全部现成组件）：
@@ -1230,7 +1233,7 @@ def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkp
     """
     cfg = MODE_CONFIGS[mode]
     project_dir = str(root_dir or Path(__file__).resolve().parent)
-    _fs_backend = FilesystemBackend(root_dir=project_dir, virtual_mode=True)
+    _fs_backend = restricted_filesystem_backend(project_dir)
     metadata = getattr(model, "profile", None) or {}
     # A new GUI-configured custom model may have no registered context limit.
     # Keep it usable without inventing a token window; users can set its real limit.
@@ -1238,19 +1241,24 @@ def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkp
     skills = SkillRuntime(project_dir, scope=skill_scope, on_event=on_skill)
     selected_context = skills.selected(selected_skills)
     from turn_control import control_middleware
+    agent_tools = [*(get_tools(cfg["tools"]) if cfg["tools"] else []), *research_agent_tools(model, project_dir, mode, on_subagent),
+                   *test_agent_tools(model, project_dir, mode, on_subagent), *web_advisor_tools(model, project_dir, mode, on_web_advisor, cancelled),
+                   *experiment_agent_tools(project_dir, mode, on_experiment), *skills.tools()]
+    if approval_mode == "read_only":
+        agent_tools = [tool for tool in agent_tools if tool.name not in {"create_experiment", "delegate_tests", "ask_web_advisor", "compress"}]
     agent = create_agent(
         model=model,
-        tools=[*(get_tools(cfg["tools"]) if cfg["tools"] else []), *research_agent_tools(model, project_dir, mode, on_subagent), *test_agent_tools(model, project_dir, mode, on_subagent),
-               *web_advisor_tools(model, project_dir, mode, on_web_advisor, cancelled), *experiment_agent_tools(project_dir, mode, on_experiment), *skills.tools()],
+        tools=agent_tools,
         system_prompt=compose_system(cfg["prompt"], custom_prompt) + DATA_RULES + DELEGATION_RULES + EXPERIMENT_RULES + ((TEST_DELEGATION_RULES + WEB_ADVISOR_RULES) if mode in {"agent", "code"} else "") + skills.prompt() + (
             "\n缺少执行任务所必需的选择时，使用 ask_user 提问并等待回答。"
             "查看远程服务器目录或文本优先使用 ssh_read；它只支持列目录、读文本和查看文件信息。"
             "明确的只读命令可直接执行；修改命令、覆盖文件和修改源码会请求审批。"
             "用户拒绝某操作后不要以其他工具绕过该决定。" if mode != "chat" else ""),
         middleware=[
+            permission_middleware(project_dir, approval_mode),
             PatchToolCallsMiddleware(),
             HumanInTheLoopMiddleware(
-                interrupt_on=interrupt_config(project_dir)
+                interrupt_on=interrupt_config(project_dir, approval_mode, [tool.name for tool in agent_tools])
             ),
             ModelRetryMiddleware(max_retries=0 if getattr(model, "qwen_guarded", False) else 3),
             ToolRetryMiddleware(max_retries=2),
@@ -1259,7 +1267,7 @@ def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkp
             TodoListMiddleware(),
             FilesystemMiddleware(
                 backend=_fs_backend,
-                tools=["ls", "read_file", "write_file", "edit_file", "glob", "grep"],
+                tools=["ls", "read_file", "glob", "grep"] + ([] if approval_mode == "read_only" else ["write_file", "edit_file"]),
             ),
             # 显式给 trigger：新版默认 trigger=None 会让摘要永不触发。
             # backend 让被驱逐的历史原文落盘到 conversation_history/，可 read_file 取回。
@@ -1372,6 +1380,18 @@ def _chat_loop(
                     convo.append(ToolMessage(content="用户已补充新方向，本次旧工具请求已取消，未执行。", tool_call_id=tc["id"], status="error"))
                     continue
             tool = by_name.get(tc["name"])
+            if control and getattr(control, "approval_mode", "default") == "ask" and tool:
+                decision = control.review_tool(tc["name"], tc["args"])
+                if decision["type"] == "reject":
+                    convo.append(ToolMessage(content=decision.get("message") or "用户拒绝，操作未执行。", tool_call_id=tc["id"], status="error"))
+                    continue
+                if decision["type"] == "edit":
+                    tc = {**tc, "args": decision["edited_action"]["args"]}
+            if control and getattr(control, "approval_mode", "default") == "read_only":
+                from approval_policy import read_only_tool
+                if not read_only_tool(project_root(), tc["name"], tc["args"]):
+                    convo.append(ToolMessage(content="只读模式：此操作未执行。", tool_call_id=tc["id"], status="error"))
+                    continue
             if tool and tc["name"] in SUBAGENT_TOOL_NAMES:
                 result = tool.invoke({"name": tc["name"], "args": tc["args"], "id": tc["id"], "type": "tool_call"})
                 result = result.content if isinstance(result, ToolMessage) else result
@@ -1523,6 +1543,9 @@ def session_chat_reply(ctx: dict, question: str, *, on_draft=None, on_answer=Non
         memory_tools=[*( [source_tool(store, sid), *research_chat_tools(model, Path(store._path).parent, store, sid, run_id, ctx.get("on_subagent"))] if store else []), *skills.tools()],
         skill_context=skill_context, skill_catalog=skills.prompt(),
     )
+    if metadata := ctx.get("message_metadata"):
+        for message in updated_history[history_size:]:
+            message.additional_kwargs.setdefault("workbench", metadata(message.type))
     if store is not None:
         saved_count = ctx["saved_message_count"]
         prefix = ctx.get("context_prefix_count", 0)

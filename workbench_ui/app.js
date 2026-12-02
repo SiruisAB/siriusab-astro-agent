@@ -787,6 +787,7 @@ function showWebAdvisorSettings(config = {}) {
   $("settings-web-cdp").value = config.cdp_endpoint || "http://127.0.0.1:9222";
   $("settings-web-timeout").value = config.timeout ?? 180;
   $("settings-web-idle").value = config.auto_close_minutes ?? 0;
+  $("settings-web-browser-path").value = config.browser_path || "";
   $("settings-web-browser").value = config.browser_type || "dedicated";
   $("settings-web-proxy-mode").value = config.proxy_mode || "system";
   $("settings-web-proxy-url").value = config.proxy_url || "";
@@ -816,6 +817,7 @@ function captureWebAdvisorSettings() {
   return {enabled: $("settings-web-enabled").checked, cdp_endpoint: $("settings-web-cdp").value.trim(),
     timeout: Number($("settings-web-timeout").value), dedicated_profile: $("settings-web-dedicated").checked,
     auto_close_minutes: Number($("settings-web-idle").value),
+    browser_path: $("settings-web-browser-path").value.trim(),
     browser_type: $("settings-web-browser").value, proxy_mode: $("settings-web-proxy-mode").value,
     proxy_url: $("settings-web-proxy-url").value.trim(), fingerprint_proxy_confirmed: $("settings-web-fingerprint-confirmed").checked,
     providers: [$("settings-web-chatgpt").checked ? "chatgpt" : null, $("settings-web-claude").checked ? "claude" : null,

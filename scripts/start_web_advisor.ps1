@@ -6,7 +6,8 @@ $ErrorActionPreference = 'Stop'
 $webRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Push-Location -LiteralPath $webRoot
 try {
-    # Stdin avoids native argument quote stripping in Windows PowerShell 5.1.
+    # 本项目统一由 PowerShell 7（pwsh）运行此脚本，不回落 Windows PowerShell 5.1。
+    # 设置 JSON 经 stdin 交给 Python，避免原生命令行参数的引号剥离问题。
     if (-not $PythonExecutable) {
         $PythonExecutable = @('.conda\python.exe', '.conda\Scripts\python.exe') |
             ForEach-Object { Join-Path $webRoot $_ } |
@@ -50,7 +51,24 @@ try {
     # Browser precedence: explicit override, then lightweight Chromium builds,
     # then Chrome, then Edge (largest footprint and bundles more background services).
     # Set ASTRO_WEB_BROWSER to an absolute exe path to force a specific browser.
+    # 浏览器解析复用 Python 侧同一套规则（browser_env.resolve），此处不再重复维护清单。
+    $webResolved = $null
+    try {
+        $webResolveCmd = 'import json; from browser_env import resolve; from workbench_settings import ROOT; print(json.dumps({"browser": resolve(ROOT)}))'
+        $webResolvedJson = $webResolveCmd | & $PythonExecutable -X utf8 -
+        if ($LASTEXITCODE -eq 0 -and $webResolvedJson) {
+            $webResolved = ($webResolvedJson | ConvertFrom-Json).browser
+        }
+    } catch { $webResolved = $null }
+
     $webCandidates = @()
+    if ($webResolved) {
+        $webCandidates += $webResolved
+    }
+    # 设置文件里的路径优先：环境变量要等 Explorer 重启才会被新窗口继承，配置则是即时生效。
+    if ($webSettings.browser_path) {
+        $webCandidates += $webSettings.browser_path
+    }
     if ($env:ASTRO_WEB_BROWSER) {
         $webCandidates += $env:ASTRO_WEB_BROWSER
     }

@@ -3,8 +3,10 @@
 import contextvars
 import threading
 from contextlib import contextmanager, suppress
+from datetime import datetime
 
 CURRENT = contextvars.ContextVar("workbench_turn_control", default=None)
+_CLIENT_HOOKS_LOCK = threading.Lock()
 
 
 class TurnStopped(BaseException):
@@ -20,7 +22,7 @@ class TurnControl:
         self.seen = {}
         self.accepting = True
         self.responses = []
-        self.clients = set()
+        self.client_hooks = {}
         self.publish = publish or (lambda *args, **kwargs: None)
 
     @contextmanager
@@ -29,7 +31,10 @@ class TurnControl:
         try:
             yield
         finally:
-            CURRENT.reset(token)
+            try:
+                self._detach_model_hooks()
+            finally:
+                CURRENT.reset(token)
 
     def check(self):
         if self.stopped.is_set():
@@ -46,7 +51,8 @@ class TurnControl:
             if len(self.seen) >= 20 or sum(len(value) for value in self.seen.values()) + len(text) > 48000:
                 raise ValueError("本轮补充消息最多 20 条、合计 48000 字符")
             self.seen[identifier] = text
-            self.pending.append({"id": identifier, "text": text})
+            self.pending.append({"id": identifier, "text": text,
+                                 "timestamp": datetime.now().astimezone().isoformat(timespec="seconds")})
         return True
 
     def has_pending(self):
@@ -62,13 +68,15 @@ class TurnControl:
         for item in items:
             self.publish("steer_applied", id=item["id"], text=item["text"])
         return [HumanMessage(content=item["text"], id="steer-" + item["id"],
-                             additional_kwargs={"user_supplement": True, "supplement_id": item["id"]}) for item in items]
+                             additional_kwargs={"user_supplement": True, "supplement_id": item["id"],
+                                                "workbench": {"timestamp": item["timestamp"]}}) for item in items]
 
     def applied_messages(self, start=0):
         from langchain_core.messages import HumanMessage
         with self.lock:
             return [HumanMessage(content=item["text"], id="steer-" + item["id"],
-                                 additional_kwargs={"user_supplement": True, "supplement_id": item["id"]}) for item in self.applied[start:]]
+                                 additional_kwargs={"user_supplement": True, "supplement_id": item["id"],
+                                                    "workbench": {"timestamp": item["timestamp"]}}) for item in self.applied[start:]]
 
     def seal_if_empty(self):
         self.check()
@@ -90,22 +98,40 @@ class TurnControl:
                 response.close()
 
     def track_model(self, model):
-        # Each GUI turn owns these SDK clients; never close a shared global client.
+        # LangChain may cache the HTTP transport across SDK clients and turns.
+        # Only handle this turn's requests, and never close the shared transport.
         client = getattr(getattr(model, "root_client", None), "_client", None)
-        if client is None or not hasattr(client, "event_hooks") or id(client) in self.clients:
+        if client is None or not hasattr(client, "event_hooks"):
             return model
-        self.clients.add(id(client))
+
         def request_hook(request):
-            self.check()
+            if CURRENT.get() is self:
+                self.check()
+
         def response_hook(response):
+            if CURRENT.get() is not self:
+                return
             with self.lock:
                 self.responses.append(response)
             if self.stopped.is_set():
                 response.close()
                 self.check()
-        client.event_hooks.setdefault("request", []).append(request_hook)
-        client.event_hooks.setdefault("response", []).append(response_hook)
+
+        hooks = {"request": request_hook, "response": response_hook}
+        with _CLIENT_HOOKS_LOCK:
+            if id(client) not in self.client_hooks:
+                for event, hook in hooks.items():
+                    client.event_hooks[event] = [*client.event_hooks.get(event, ()), hook]
+                self.client_hooks[id(client)] = (client, hooks)
         return model
+
+    def _detach_model_hooks(self):
+        with _CLIENT_HOOKS_LOCK:
+            for client, hooks in self.client_hooks.values():
+                for event, hook in hooks.items():
+                    client.event_hooks[event] = [item for item in client.event_hooks.get(event, ())
+                                                 if item is not hook]
+            self.client_hooks.clear()
 
 
 def check_turn():

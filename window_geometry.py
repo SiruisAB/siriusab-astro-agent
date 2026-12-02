@@ -5,20 +5,45 @@ import os
 
 DEFAULT_WORK_AREA = (0, 0, 1366, 768)
 
+# 设计基准：与 DeepSeek Harness 的默认窗口一致（Electron 1280x820）。
+# 窗口按这个宽高比等比缩放，所以不同屏幕上版式比例一致。
+DESIGN_SIZE = (1280, 820)
+# 相对「可用工作区」的填充上限：等比缩放时取两者中更紧的那个，
+# 因此窗口一定能完整放进工作区并留出桌面边距。
+FILL_RATIO = (0.90, 0.90)
+# 极窄屏幕上的下限；不会超过工作区本身。
+MIN_SIZE = (900, 600)
+
 
 def window_bounds(work_area):
     """Return centered (x, y, width, height) in desktop logical coordinates.
 
-    Never impose a minimum larger than a small screen. Cap large-screen windows
-    at a comfortable reading size, and leave visible desktop around all edges.
-    The work area, unlike the full monitor rectangle, excludes the taskbar.
+    Width and height keep DESIGN_SIZE's aspect ratio, scaled to the monitor's
+    work area (which excludes the taskbar), then centered. Because the scale is
+    min(width_fit, height_fit), the window always fits inside the work area with
+    a visible margin, on both small laptops and large 4K panels.
     """
     left, top, right, bottom = work_area
     available_width, available_height = right - left, bottom - top
     if available_width <= 0 or available_height <= 0:
         raise ValueError("Screen work area must have positive dimensions")
-    width = min(1440, max(1, round(available_width * 0.88)))
-    height = min(960, max(1, round(available_height * 0.86)))
+
+    base_width, base_height = DESIGN_SIZE
+    scale = min(available_width * FILL_RATIO[0] / base_width,
+                available_height * FILL_RATIO[1] / base_height)
+    width = max(1, round(base_width * scale))
+    height = max(1, round(base_height * scale))
+
+    # 下限只在小屏幕上生效，且永远不超出可用区域。
+    if width < MIN_SIZE[0] and MIN_SIZE[0] <= available_width:
+        width = MIN_SIZE[0]
+        height = max(1, round(width * base_height / base_width))
+    if height < MIN_SIZE[1] and MIN_SIZE[1] <= available_height:
+        height = MIN_SIZE[1]
+        width = max(1, round(height * base_width / base_height))
+    width = min(width, available_width)
+    height = min(height, available_height)
+
     return (left + (available_width - width) // 2,
             top + (available_height - height) // 2, width, height)
 
