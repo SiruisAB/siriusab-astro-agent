@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 from model_endpoints import resolve_endpoint
+from mode_prompts import MODE_PROMPTS
 
 
 ROOT = Path(__file__).resolve().parent
@@ -135,7 +136,7 @@ class WorkbenchSettings:
     def load(self):
         if not self.path.exists():
             return {"version": 1, "revision": "initial", "port": 8765,
-                    "models": {}, "disabled_profiles": [], "web_advisor": web_advisor_config()}
+                    "models": {}, "disabled_profiles": [], "mode_prompts": {}, "web_advisor": web_advisor_config()}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if (not isinstance(data, dict) or data.get("version") != 1
@@ -147,6 +148,11 @@ class WorkbenchSettings:
                     or any(not isinstance(name, str) for name in data["disabled_profiles"])):
                 raise ValueError
             data["web_advisor"] = web_advisor_config(data.get("web_advisor"))
+            raw_prompts = data.get("mode_prompts", {})
+            if not isinstance(raw_prompts, dict) or any(
+                    k not in MODE_PROMPTS or not isinstance(v, str) for k, v in raw_prompts.items()):
+                raise ValueError
+            data["mode_prompts"] = dict(raw_prompts)
             return data
         except (ValueError, UnicodeError) as exc:
             raise ValueError("本地设置文件格式不正确，请检查 .workbench/settings.json") from exc
@@ -160,10 +166,18 @@ class WorkbenchSettings:
             result[name] = {**result.get(name, {}), **model}
         return result
 
+    def mode_prompts(self, data=None):
+        data = self.load() if data is None else data
+        overrides = data.get("mode_prompts", {})
+        return {mode: overrides.get(mode, default) for mode, default in MODE_PROMPTS.items()}
+
     def public(self, base, data=None):
         data = self.load() if data is None else data
         profiles = self.profiles(base, data)
-        return {"revision": data["revision"], "port": data["port"], "web_advisor": web_advisor_config(data.get("web_advisor")), "models": [
+        return {"revision": data["revision"], "port": data["port"],
+                "mode_prompts": self.mode_prompts(data),
+                "default_mode_prompts": dict(MODE_PROMPTS),
+                "web_advisor": web_advisor_config(data.get("web_advisor")), "models": [
             {"id": name, "label": model.get("label") or name, "model": model.get("model", ""),
              "provider": model.get("provider") or model.get("label") or name,
              "reasoning_efforts": normalize_reasoning_efforts(
@@ -258,8 +272,21 @@ class WorkbenchSettings:
                                   for key in ("browser_type", "cdp_endpoint", "proxy_mode", "proxy_url"))
             if changed_browser and "fingerprint_proxy_confirmed" not in incoming_web:
                 web_value["fingerprint_proxy_confirmed"] = False
+        if "mode_prompts" in payload:
+            incoming_prompts = payload.get("mode_prompts")
+            if not isinstance(incoming_prompts, dict) or set(incoming_prompts) - set(MODE_PROMPTS):
+                raise ValueError("模式提示词格式不正确")
+            saved_prompts = {}
+            for mode_key, text in incoming_prompts.items():
+                if not isinstance(text, str) or len(text) > 24_000 or "\0" in text:
+                    raise ValueError(f"{mode_key} 模式提示词须为不超过 24000 字符的文本")
+                if text != MODE_PROMPTS[mode_key]:
+                    saved_prompts[mode_key] = text
+        else:
+            saved_prompts = dict(current.get("mode_prompts", {}))
         return {"version": 1, "revision": uuid.uuid4().hex, "port": port, "models": models,
                 "disabled_profiles": sorted(set(base) - set(models)),
+                "mode_prompts": saved_prompts,
                 "web_advisor": web_advisor_config(web_value)}
 
     def save(self, data, expected_revision):

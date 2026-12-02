@@ -1,6 +1,7 @@
 mod network;
 mod onboarding;
 mod panels;
+mod terminal;
 mod theme;
 
 #[cfg(test)]
@@ -395,6 +396,9 @@ struct NativeWorkbench {
     default_mode: String,
     onboarding_done: bool,
     onboarding: OnboardingState,
+    mode_prompts: HashMap<String, String>,
+    mode_prompt_disabled: HashSet<String>,
+    prompt_viewer_open: bool,
     markdown_cache: CommonMarkCache,
     mode: String,
     profile: String,
@@ -452,6 +456,7 @@ impl NativeWorkbench {
                 scale: ui_scale,
                 default_mode: "agent".to_owned(),
                 onboarding_done: true,
+                mode_prompt_disabled: Vec::new(),
             },
         )
     }
@@ -483,6 +488,9 @@ impl NativeWorkbench {
             default_mode: mode.clone(),
             onboarding_done: prefs.onboarding_done,
             onboarding,
+            mode_prompts: HashMap::new(),
+            mode_prompt_disabled: prefs.mode_prompt_disabled.into_iter().collect(),
+            prompt_viewer_open: false,
             markdown_cache: CommonMarkCache::default(),
             mode,
             profile: String::new(),
@@ -554,6 +562,13 @@ impl NativeWorkbench {
                         value["workspace_path"].as_str().unwrap_or_default().into();
                     self.profiles = value["profiles"].as_array().cloned().unwrap_or_default();
                     self.sessions = value["sessions"].as_array().cloned().unwrap_or_default();
+                    if let Some(prompts) = value["mode_prompts"].as_object() {
+                        for (k, v) in prompts {
+                            if let Some(text) = v.as_str() {
+                                self.mode_prompts.insert(k.clone(), text.to_owned());
+                            }
+                        }
+                    }
                     if !self.profiles.iter().any(|item| item["id"] == self.profile) {
                         self.profile = self
                             .profiles
@@ -693,11 +708,7 @@ impl NativeWorkbench {
                                 self.onboarding_done = true;
                                 self.default_mode =
                                     normalize_mode(&self.onboarding.preferred_mode).to_owned();
-                                let _ = save_ui_preferences(&UiPreferences {
-                                    scale: self.ui_scale,
-                                    default_mode: self.default_mode.clone(),
-                                    onboarding_done: true,
-                                });
+                                let _ = self.save_current_ui_preferences();
                                 let target_mode = self.default_mode.clone();
                                 self.set_mode(&target_mode);
                                 if let Some(profile_id) = self.onboarding.target_profile_id.take() {
@@ -721,6 +732,19 @@ impl NativeWorkbench {
                                 mode: self.mode.clone(),
                             })
                             .ok();
+                    }
+                }
+                EventMessage::SshWs { tab_id, event } => {
+                    self.panels
+                        .ssh
+                        .handle_ws_event(&tab_id, &event, &self.command_tx);
+                }
+                EventMessage::SshWsClosed { tab_id, error } => {
+                    self.panels.ssh.handle_ws_closed(&tab_id, error);
+                }
+                EventMessage::SshKeyPicked(picked) => {
+                    if let Some(path) = picked {
+                        self.panels.ssh.profile_draft.key_path = path;
                     }
                 }
             }
@@ -1142,6 +1166,7 @@ impl NativeWorkbench {
             "text": question.clone(),
             "attachments": self.panels.attachments,
             "approval_mode": self.approval_mode,
+            "use_default_prompt": self.is_mode_prompt_enabled(&self.mode),
         });
         if !self.panels.selected_skills.is_empty() {
             payload["skills"] = json!(self.panels.selected_skills);
@@ -1508,8 +1533,8 @@ impl NativeWorkbench {
                 .hint_text("⌕  搜索对话"),
         );
         let query = self.session_filter.trim().to_lowercase();
-        // Reserve room for the search field, separator, and the pinned settings entry.
-        let list_height = (ui.available_height() - 68.0).max(0.0);
+        // Reserve room for the separator, SSH shortcut, and pinned settings entry.
+        let list_height = (ui.available_height() - 104.0).max(0.0);
         let now = local_timestamp();
         egui::ScrollArea::vertical()
             .id_salt("session-list")
@@ -1615,6 +1640,32 @@ impl NativeWorkbench {
                 }
             });
         ui.separator();
+        let live_ssh = self
+            .panels
+            .ssh
+            .tabs
+            .values()
+            .filter(|t| t.status() == "connected")
+            .count();
+        let ssh_label = if live_ssh > 0 {
+            format!(">_  远程终端 ({live_ssh})")
+        } else {
+            ">_  远程终端 (SSH)".to_owned()
+        };
+        if ui
+            .add_sized(
+                [ui.available_width(), 32.0],
+                egui::Button::selectable(
+                    self.panels.page == Page::Ssh,
+                    egui::RichText::new(ssh_label).strong(),
+                ),
+            )
+            .clicked()
+        {
+            self.panels.page = Page::Ssh;
+            self.panels.error.clear();
+            focus_main = true;
+        }
         if ui
             .add_sized(
                 [ui.available_width(), 32.0],
@@ -1661,19 +1712,32 @@ impl NativeWorkbench {
         };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.set_min_height(32.0);
-            if ui
-                .add(egui::Button::selectable(
-                    self.panels.file_pane,
-                    if self.panels.file_pane {
-                        "隐藏文件"
+                if ui
+                    .add(egui::Button::selectable(
+                        self.panels.page == Page::Ssh,
+                        "远程终端",
+                    ))
+                    .clicked()
+                {
+                    self.panels.page = if self.panels.page == Page::Ssh {
+                        Page::Conversation
                     } else {
-                        "项目文件"
-                    },
-                ))
-                .clicked()
-            {
-                self.panels.file_pane = !self.panels.file_pane;
-            }
+                        Page::Ssh
+                    };
+                }
+                if ui
+                    .add(egui::Button::selectable(
+                        self.panels.file_pane,
+                        if self.panels.file_pane {
+                            "隐藏文件"
+                        } else {
+                            "项目文件"
+                        },
+                    ))
+                    .clicked()
+                {
+                    self.panels.file_pane = !self.panels.file_pane;
+                }
             let (status, color) = if !self.error.is_empty() {
                 ("有错误".to_owned(), theme::ERROR)
             } else if self.busy {
@@ -2179,6 +2243,125 @@ impl NativeWorkbench {
                     });
             });
         }
+        let prompt_on = self.is_mode_prompt_enabled(&self.mode);
+        let prompt_btn = if prompt_on {
+            egui::Button::new(egui::RichText::new("提示词 ✓").small().color(theme::ACCENT))
+                .fill(theme::ACCENT_SOFT)
+                .stroke(egui::Stroke::new(1.0, theme::ACCENT_BORDER))
+        } else {
+            egui::Button::new(egui::RichText::new("提示词 ✕").small().color(theme::WARNING))
+                .fill(theme::WARNING_SOFT)
+                .stroke(egui::Stroke::new(1.0, theme::WARNING))
+        };
+        if ui
+            .add(prompt_btn)
+            .on_hover_text("查看当前模式的默认系统提示词，并选择是否启用")
+            .clicked()
+        {
+            self.prompt_viewer_open = !self.prompt_viewer_open;
+        }
+    }
+
+    fn is_mode_prompt_enabled(&self, mode: &str) -> bool {
+        !self.mode_prompt_disabled.contains(mode)
+    }
+
+    fn save_current_ui_preferences(&self) -> Result<(), String> {
+        let mut disabled: Vec<String> = self.mode_prompt_disabled.iter().cloned().collect();
+        disabled.sort();
+        save_ui_preferences(&UiPreferences {
+            scale: self.ui_scale,
+            default_mode: self.default_mode.clone(),
+            onboarding_done: self.onboarding_done,
+            mode_prompt_disabled: disabled,
+        })
+    }
+
+    fn render_prompt_viewer(&mut self, ctx: &egui::Context) {
+        if !self.prompt_viewer_open {
+            return;
+        }
+        let mode_label = MODES
+            .iter()
+            .find(|(m, _)| *m == self.mode)
+            .map(|(_, label)| *label)
+            .unwrap_or("Agent");
+        let mut open = self.prompt_viewer_open;
+        let mut enabled = self.is_mode_prompt_enabled(&self.mode);
+        let prompt_text = self
+            .mode_prompts
+            .get(&self.mode)
+            .cloned()
+            .unwrap_or_else(|| "正在加载当前模式的默认提示词…".to_owned());
+        let locked = self.busy || self.pending.is_some();
+
+        egui::Window::new(format!("{mode_label} 模式默认提示词"))
+            .id(egui::Id::unique("mode-prompt-viewer-window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .default_height(400.0)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut enabled,
+                            format!("在「{mode_label}」模式中启用默认系统提示词"),
+                        )
+                        .changed()
+                    {
+                        if enabled {
+                            self.mode_prompt_disabled.remove(&self.mode);
+                        } else {
+                            self.mode_prompt_disabled.insert(self.mode.clone());
+                        }
+                        if let Err(err) = self.save_current_ui_preferences() {
+                            self.error = format!("提示词偏好未能保存：{err}");
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(if enabled {
+                        "当前已启用：发送消息时会自动附带下方模式角色与行为提示词。"
+                    } else {
+                        "当前已关闭：发送消息时不再注入下方模式默认提示词，仅保留你的输入、已选技能与核心安全/工具规则。"
+                    })
+                    .small()
+                    .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("mode-prompt-body", &self.mode))
+                    .max_height((ui.available_height() - 42.0).max(160.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut buf = prompt_text.clone();
+                        ui.add_sized(
+                            [ui.available_width(), ui.available_height().max(160.0)],
+                            egui::TextEdit::multiline(&mut buf)
+                                .font(egui::FontId::proportional(13.0))
+                                .interactive(false),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("复制提示词").clicked() {
+                        ui.ctx().copy_text(prompt_text.clone());
+                        self.status = "已复制当前模式提示词".to_owned();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            self.prompt_viewer_open = false;
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.prompt_viewer_open = false;
+        }
     }
 
     fn render_composer_details(&mut self, ui: &mut egui::Ui) {
@@ -2516,11 +2699,7 @@ impl NativeWorkbench {
         self.onboarding.error.clear();
         self.onboarding_done = true;
         self.default_mode = normalize_mode(&self.onboarding.preferred_mode).to_owned();
-        let _ = save_ui_preferences(&UiPreferences {
-            scale: self.ui_scale,
-            default_mode: self.default_mode.clone(),
-            onboarding_done: true,
-        });
+        let _ = self.save_current_ui_preferences();
         let target_mode = self.default_mode.clone();
         self.set_mode(&target_mode);
         self.status = "已跳过 API Key 配置，可在左下角「⚙ 设置」中随时添加".to_owned();
@@ -2721,6 +2900,16 @@ impl NativeWorkbench {
                     self.panels.render_files(ui, &self.command_tx, locked);
                 } else if page == Page::Conversation {
                     self.render_messages(ui);
+                } else if page == Page::Ssh {
+                    self.panels.render_ssh(ui, &self.command_tx);
+                    if let Some(snippet) = self.panels.ssh.send_to_ai_pending.take() {
+                        if !self.prompt.is_empty() && !self.prompt.ends_with('\n') {
+                            self.prompt.push('\n');
+                        }
+                        self.prompt.push_str(&snippet);
+                        self.panels.page = Page::Conversation;
+                        self.status = "已把远程终端输出填入对话输入框".to_owned();
+                    }
                 } else {
                     let old_scale = self.ui_scale;
                     let old_mode = self.default_mode.clone();
@@ -2738,11 +2927,7 @@ impl NativeWorkbench {
                         if self.ui_scale != old_scale {
                             ui.ctx().set_zoom_factor(self.ui_scale);
                         }
-                        if let Err(error) = save_ui_preferences(&UiPreferences {
-                            scale: self.ui_scale,
-                            default_mode: self.default_mode.clone(),
-                            onboarding_done: self.onboarding_done,
-                        }) {
+                        if let Err(error) = self.save_current_ui_preferences() {
                             self.panels.error = format!("界面偏好未能保存：{error}");
                         }
                     }
@@ -2754,6 +2939,7 @@ impl NativeWorkbench {
                     }
                 }
             });
+        self.render_prompt_viewer(ui.ctx());
     }
 }
 
@@ -2816,6 +3002,7 @@ struct UiPreferences {
     scale: f32,
     default_mode: String,
     onboarding_done: bool,
+    mode_prompt_disabled: Vec<String>,
 }
 
 impl Default for UiPreferences {
@@ -2824,6 +3011,7 @@ impl Default for UiPreferences {
             scale: 0.95,
             default_mode: "agent".to_owned(),
             onboarding_done: false,
+            mode_prompt_disabled: Vec::new(),
         }
     }
 }
@@ -2859,6 +3047,14 @@ fn parse_ui_preferences(contents: &str) -> UiPreferences {
             .unwrap_or("agent")
             .to_owned(),
         onboarding_done: value["onboarding_done"].as_bool().unwrap_or(false),
+        mode_prompt_disabled: value["mode_prompt_disabled"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| normalize_mode(s).to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -2894,6 +3090,7 @@ fn save_ui_preferences(prefs: &UiPreferences) -> Result<(), String> {
             "scale": nearest_ui_scale(prefs.scale as f64),
             "default_mode": normalize_mode(&prefs.default_mode),
             "onboarding_done": prefs.onboarding_done,
+            "mode_prompt_disabled": prefs.mode_prompt_disabled,
         }))
         .map_err(|error| error.to_string())?,
     )

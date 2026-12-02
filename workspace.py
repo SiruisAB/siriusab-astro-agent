@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -45,6 +46,9 @@ from turn_control import TurnControl, TurnStopped
 from experiment_store import ExperimentStore, ExperimentChanged, digest as experiment_digest, encoded as experiment_json
 from workspace_projects import WorkspaceProjects
 from approval_policy import APPROVAL_MODES
+from ssh_store import SshStore
+from ssh_manager import SshManager
+from mode_prompts import MODE_PROMPTS
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "workbench_ui"
@@ -457,6 +461,8 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 "memory_token": memory_token,
                 "profiles": {profile_name: profile}, "current": profile_name,
                 "custom_prompts": {}, "attachments": attachments,
+                "use_default_prompt": profile.get("_use_default_prompt", True),
+                "mode_prompt": (profile.get("_mode_prompts") or {}).get("chat"),
                 "knowledge": knowledge,
                 "on_subagent": lambda event: turn.emit("subagent", **event),
                 "project_dir": tasks.root if tasks else Path(store._path).parent,
@@ -498,7 +504,8 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                         context = [*context, retrieval_message(retrieved["text"])]
                         turn.emit("retrieval", references=retrieved["references"], engine=retrieved["engine"],
                                   knowledge_count=retrieved["knowledge_count"], warnings=retrieved["warnings"])
-                    identity = {**model_identity(profile), "approval_mode": profile.get("_approval_mode", "default")}
+                    identity = {**model_identity(profile), "approval_mode": profile.get("_approval_mode", "default"),
+                                "use_default_prompt": profile.get("_use_default_prompt", True)}
                     if profile.get("_skills"):
                         identity["skills"] = profile["_skills"]
                     reasoning_efforts = normalize_reasoning_efforts(
@@ -516,7 +523,9 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                                             on_web_advisor=lambda event: turn.emit("web_advisor", **event),
                                             cancelled=lambda: turn.closed.is_set() or turn.control.stopped.is_set(), turn_control=turn.control,
                                             on_experiment=lambda event: turn.emit("experiment", **event),
-                                            approval_mode=profile.get("_approval_mode", "default"))
+                                            approval_mode=profile.get("_approval_mode", "default"),
+                                            use_default_prompt=profile.get("_use_default_prompt", True),
+                                            default_prompt_override=(profile.get("_mode_prompts") or {}).get(mode))
                 turn.root_dir = tasks.root
                 config["configurable"]["thread_id"] = record["thread_id"]
                 config["configurable"].update({"conversation_id": sid, "memory_db": store._path,
@@ -660,7 +669,7 @@ async def _stream_turn(socket, args):
 async def _local_only(request, handler):
     if request.url.host not in {"127.0.0.1", "localhost"}:
         raise web.HTTPForbidden(text="请从本机打开工作台")
-    if (request.path == "/api/run" or request.method == "POST") and request.headers.get("Origin") != f"http://{request.host}":
+    if (request.path == "/api/run" or request.path.startswith("/api/ssh/ws/") or request.method == "POST") and request.headers.get("Origin") != f"http://{request.host}":
         raise web.HTTPForbidden(text="请求来源无效")
     return await handler(request)
 
@@ -686,7 +695,7 @@ async def _advisor_autoclose(root):
 
 def _source_revision():
     files = ("workspace.py", "workspace_projects.py", "chatstore.py", "approval_policy.py", "turn_control.py",
-             "main.py", "tools.py", "workbench_usage.py", "workbench_settings.py")
+             "main.py", "mode_prompts.py", "tools.py", "workbench_usage.py", "workbench_settings.py", "ssh_store.py", "ssh_manager.py")
     digest = hashlib.sha256()
     for name in files:
         digest.update((ROOT / name).read_bytes())
@@ -703,6 +712,12 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     profiles = settings.profiles(base_profiles)
     owns_hub = project_hub is None
     project_hub = project_hub or WorkspaceProjects(root, base_profiles=base_profiles)
+    if not hasattr(project_hub, "ssh_store"):
+        project_hub.ssh_store = SshStore(project_hub.root)
+    if not hasattr(project_hub, "ssh_manager"):
+        project_hub.ssh_manager = SshManager(project_hub.ssh_store)
+    ssh_store = project_hub.ssh_store
+    ssh_manager = project_hub.ssh_manager
     is_primary = root == project_hub.root
     if not is_primary:
         def refresh_inherited(new_base):
@@ -827,7 +842,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     async def health(request):
         return web.json_response({"service": "astro-agent-workbench", "protocol": 2,
                                   "workspace": str(root), "engine": RUNTIME.snapshot(),
-                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments"],
+                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments", "ssh_workbench_v1", "mode_prompts_v1"],
                                   "pid": os.getpid(), "source_changed": _source_revision() != source_revision})
 
     @routes.get("/api/projects")
@@ -1054,6 +1069,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             "sessions": sessions,
             "workspace": root.name,
             "workspace_path": str(root),
+            "mode_prompts": await asyncio.to_thread(settings.mode_prompts),
             "projects": await asyncio.to_thread(project_hub.catalog, root),
         })
 
@@ -1422,6 +1438,277 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             message = str(exc) if isinstance(exc, ValueError) else "无法在当前项目暂存附件"
             raise web.HTTPBadRequest(text=message) from exc
 
+    @routes.get("/api/ssh/state")
+    async def ssh_state(request):
+        state = await asyncio.to_thread(ssh_store.list_state)
+        state["tabs"] = ssh_manager.list_tabs()
+        return web.json_response(state)
+
+    @routes.post("/api/ssh/profiles")
+    async def ssh_upsert_profile(request):
+        try:
+            payload = await request.json()
+            profile = await asyncio.to_thread(ssh_store.upsert_profile, payload)
+            state = await asyncio.to_thread(ssh_store.list_state)
+            state["tabs"] = ssh_manager.list_tabs()
+            return web.json_response({"profile": profile, "state": state})
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/profiles/import-config")
+    async def ssh_import_config(request):
+        try:
+            result = await asyncio.to_thread(ssh_store.import_openssh_config)
+            result["state"]["tabs"] = ssh_manager.list_tabs()
+            return web.json_response(result)
+        except (ValueError, OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/profiles/{pid}/delete")
+    async def ssh_delete_profile(request):
+        pid = request.match_info["pid"]
+        removed = await asyncio.to_thread(ssh_store.delete_profile, pid)
+        if not removed:
+            raise web.HTTPNotFound(text="SSH 档案不存在")
+        state = await asyncio.to_thread(ssh_store.list_state)
+        state["tabs"] = ssh_manager.list_tabs()
+        return web.json_response({"ok": True, "state": state})
+
+    @routes.post("/api/ssh/snippets")
+    async def ssh_upsert_snippet(request):
+        try:
+            payload = await request.json()
+            snippet = await asyncio.to_thread(ssh_store.upsert_snippet, payload)
+            state = await asyncio.to_thread(ssh_store.list_state)
+            state["tabs"] = ssh_manager.list_tabs()
+            return web.json_response({"snippet": snippet, "state": state})
+        except (ValueError, OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/snippets/{sid}/delete")
+    async def ssh_delete_snippet(request):
+        sid = request.match_info["sid"]
+        removed = await asyncio.to_thread(ssh_store.delete_snippet, sid)
+        if not removed:
+            raise web.HTTPNotFound(text="命令片段不存在")
+        state = await asyncio.to_thread(ssh_store.list_state)
+        state["tabs"] = ssh_manager.list_tabs()
+        return web.json_response({"ok": True, "state": state})
+
+    @routes.post("/api/ssh/tabs/open")
+    async def ssh_open_tab(request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            tab = await ssh_manager.open_tab(payload)
+            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
+        except (ValueError, TypeError, LookupError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/reconnect")
+    async def ssh_reconnect_tab(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            tab = await ssh_manager.reconnect_tab(
+                tab_id,
+                password=payload.get("password"),
+                passphrase=payload.get("passphrase"),
+                remember=bool(payload.get("remember", False)),
+                cols=payload.get("cols"),
+                rows=payload.get("rows"),
+            )
+            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/trust-host")
+    async def ssh_trust_host(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            tab = await ssh_manager.trust_host_and_reconnect(tab_id)
+            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/close")
+    async def ssh_close_tab(request):
+        tab_id = request.match_info["tab_id"]
+        await ssh_manager.close_tab(tab_id)
+        return web.json_response({"ok": True, "tabs": ssh_manager.list_tabs()})
+
+    @routes.get("/api/ssh/tabs/{tab_id}/sftp/list")
+    async def ssh_sftp_list(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            result = await ssh_manager.sftp_list(tab_id, request.query.get("path", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.get("/api/ssh/tabs/{tab_id}/sftp/preview")
+    async def ssh_sftp_preview(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            result = await ssh_manager.sftp_preview(tab_id, request.query.get("path", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/write")
+    async def ssh_sftp_write(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_write(tab_id, payload.get("path", ""), payload.get("content", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/mkdir")
+    async def ssh_sftp_mkdir(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_mkdir(tab_id, payload.get("path", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/rename")
+    async def ssh_sftp_rename(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_rename(tab_id, payload.get("old_path", ""), payload.get("new_path", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/delete")
+    async def ssh_sftp_delete(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_delete(tab_id, payload.get("path", ""), is_dir=bool(payload.get("is_dir", False)))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/upload-local")
+    async def ssh_sftp_upload_local(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_upload_local(tab_id, payload.get("local_path", ""), payload.get("remote_dir", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.post("/api/ssh/tabs/{tab_id}/sftp/download-local")
+    async def ssh_sftp_download_local(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效")
+            result = await ssh_manager.sftp_download_local(tab_id, payload.get("remote_path", ""), payload.get("local_path", ""))
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    @routes.get("/api/ssh/ws/{tab_id}")
+    async def ssh_ws(request):
+        tab_id = request.match_info["tab_id"]
+        try:
+            tab = ssh_manager.get_tab(tab_id)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2 * 1024 * 1024)
+        await socket.prepare(request)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        tab.subscribers.add(queue)
+        snapshot = base64.b64encode(tab.snapshot_bytes()).decode("ascii")
+        await socket.send_json({"kind": "snapshot", "tab": tab.to_public(), "data_b64": snapshot})
+
+        async def writer():
+            try:
+                while not socket.closed:
+                    event = await queue.get()
+                    await socket.send_json(event)
+                    if event.get("kind") == "closed":
+                        break
+            except (asyncio.CancelledError, ConnectionError):
+                pass
+
+        writer_task = asyncio.create_task(writer())
+        try:
+            async for msg in socket:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                kind = data.get("kind")
+                if kind == "input":
+                    text = data.get("data", "")
+                    if isinstance(text, str) and text:
+                        with suppress(ValueError):
+                            await ssh_manager.send_input(tab_id, text)
+                elif kind == "resize":
+                    cols = data.get("cols")
+                    rows = data.get("rows")
+                    if isinstance(cols, int) and isinstance(rows, int):
+                        with suppress(KeyError):
+                            await ssh_manager.resize(tab_id, cols, rows)
+                elif kind == "ping":
+                    await socket.send_json({"kind": "pong"})
+        except ConnectionError:
+            pass
+        finally:
+            tab.subscribers.discard(queue)
+            writer_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await writer_task
+            await socket.close()
+        return socket
+
     @routes.get("/api/run")
     async def run(request):
         socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2 * 1024 * 1024)
@@ -1478,6 +1765,13 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
                 if resuming and data.get("approval_mode", approval_mode) != approval_mode:
                     raise ValueError("待恢复任务沿用原审批模式")
                 profile["_approval_mode"] = approval_mode
+                use_default_prompt = active["model"].get("use_default_prompt", True) if resuming else data.get("use_default_prompt", True)
+                if type(use_default_prompt) is not bool:
+                    raise ValueError("提示词开关格式无效")
+                if resuming and "use_default_prompt" in data and data["use_default_prompt"] != use_default_prompt:
+                    raise ValueError("待恢复任务沿用原提示词设置")
+                profile["_use_default_prompt"] = use_default_prompt
+                profile["_mode_prompts"] = await asyncio.to_thread(settings.mode_prompts)
                 chosen = data.get("skills", [])
                 if chosen and resuming:
                     raise ValueError("待恢复任务沿用原技能快照，不能在恢复请求中替换")
@@ -1512,12 +1806,13 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             await socket.close()
         return socket
 
-    app = web.Application(middlewares=[_local_only], client_max_size=256 * 1024)
+    app = web.Application(middlewares=[_local_only], client_max_size=1024 * 1024)
     app.add_routes(routes)
     app.router.add_static("/ui/", ASSETS, show_index=False)
     app.on_response_prepare.append(_set_headers)
     if owns_hub:
         async def close_projects(_app):
+            await ssh_manager.close_all()
             await project_hub.close()
         app.on_cleanup.append(close_projects)
 

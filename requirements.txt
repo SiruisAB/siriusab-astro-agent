@@ -35,3 +35,7 @@ python-pptx>=0.6
 
 # 可选：SANDBOX_MODE=1 的 polyglot 投递（把任意文件包成合法 PNG）需要 Pillow
 # pillow>=10.0
+
+# 远程终端与 SFTP（WindTerm 风格 SSH 工作区）
+asyncssh>=2.14
+keyring>=25.0

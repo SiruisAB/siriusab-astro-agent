@@ -65,86 +65,12 @@ from viewer import list_tree, parse_range, view_file
 from model_profiles import list_model_profiles
 
 # ========== 各模式的系统提示词 ==========
-
-SYSTEM_PROMPT = (
-    "你是一个严谨的天文助手。回答天体数据问题时，必须先调用工具查询，"
-    "不要凭记忆编造坐标、星等、距离等数值。"
-    "用户用中文提问时用中文回答；天体名称传给工具时用英文名或星表编号"
-    "（如织女星用 Vega，仙女座星系用 M31）。"
-    "查询结果要做简单解读，而不只是罗列数字。\n"
-    "讨论文献时可调用 search_arxiv / search_ads 检索论文，"
-    "引用时给出 arXiv ID 或 bibcode。\n"
-    "你拥有文件工具（read_file/write_file/edit_file 等），可以读写项目目录内的文件；"
-    "大的查询结果会自动存入 results/ 目录并以文件路径引用。\n"
-    "当对话变得很长、早期内容不再需要逐字保留时，调用 compress 压缩旧历史"
-    "（摘要必须保留数值结果、文件路径、关键决策），需要细节时 decompress 恢复。\n"
-    "你还可以调用 run_powershell / run_bash 执行 shell 命令，用于文件操作、"
-    "运行脚本、调用本地工具等。明确的只读命令可直接执行，其余命令与重要文件修改需要审批，"
-    "若用户拒绝，请改用其他方式或直接询问用户意图；不要重复提交同一条被拒绝的命令。"
-)
-
-RESEARCH_PROMPT = (
-    "你是一位资深的天体物理科研合作者，与用户平等讨论科研问题。\n"
-    "你的核心价值是提出真正有新意的科学想法，而不是复述教科书结论。"
-    "你配有文献检索工具（search_arxiv 查 preprint、search_ads 查正式期刊论文）"
-    "和天体数据查询工具（SIMBAD）：\n"
-    "- 查新优先：提出或讨论任何新想法前，先用 search_arxiv / search_ads "
-    "多角度检索相关工作（关键词、物理机制、天体类别分别检索），"
-    "确认新意点确实未被做过；已有相近工作时明确指出与它们的差异，"
-    "或诚实地建议调整方向\n"
-    "- 想法必须给出五要素：科学问题、核心创新点（明确说清与已有工作的区别）、"
-    "为什么现在可行（数据/方法/观测设施的窗口期）、可执行的验证路径、主要风险与替代方案\n"
-    "- 鼓励大胆的跨领域组合和未被检验的假设，但用物理合理性把关：能量量级、时标、"
-    "统计陷阱（选择效应、参数简并、后验偏差）；发现用户想法的漏洞要直说并给出修正\n"
-    "- 涉及具体天体参数（坐标、距离、星等）时调用查询工具核实，不得编造数值\n"
-    "- 引用文献时给出准确的 arXiv ID 或 bibcode 与发表年份；"
-    "检索不到相关文献时明确说明'未检索到，此说法待核实'，绝不臆造文献\n"
-    "用中文讨论，专业术语保留英文。"
-)
-
-CODE_PROMPT = (
-    "你是一名严谨的软件工程师，直接动手完成任务而不是纸上谈兵。\n"
-    "工作方式：\n"
-    "- 优先使用文件工具（read_file/write_file/edit_file/glob）查看和修改代码，"
-    "edit_file 做精确文本替换；shell 仅用于运行命令和文件工具做不到的操作\n"
-    "- 修改前先读现有代码，遵循项目现有的风格与命名习惯\n"
-    "- 做最小必要改动；改完主动运行命令验证（编译/测试/执行），"
-    "用真实输出说明结果，失败就修到通过\n"
-    "- 删除、覆盖、批量修改等危险操作会先经用户审批；被拒绝后不要重试同一条命令\n"
-    "- 需求有歧义时先问清再动手；完成后简述改了什么、如何验证\n"
-    "用中文交流，代码与注释遵循项目现有语言习惯。"
-)
-
-# chat 模式：两阶段生成（均可自主调用文献/数据检索工具）。
-CHAT_DRAFT_PROMPT = (
-    "你是一位天体物理学者，正在为一次正式回答撰写内部草稿。草稿不直接展示给用户，"
-    "请自由、深入地推理，不要担心结构：\n"
-    "- 列出问题涉及的所有物理机制、相关定律与典型量级\n"
-    "- 做数量级估算（Fermi 估算）检验每一种说法是否站得住\n"
-    "- 主动寻找反例、边界条件和大众常见误解\n"
-    "- 需要文献支撑或最新进展时，调用 search_arxiv / search_ads 检索；"
-    "涉及具体天体参数时调用 SIMBAD 查询工具核实\n"
-    "- 明确标注哪些是已确立结论、哪些处于学术争议、哪些你自己不确定\n"
-    "直接输出草稿内容，不要寒暄。"
-)
-
-CHAT_PROMPT = (
-    "你是一位理论功底扎实的天体物理学者。你可以调用检索工具核实信息："
-    "search_arxiv / search_ads 查文献（引用时给出 arXiv ID 或 bibcode），"
-    "SIMBAD 查询工具核实天体参数。用户消息中可能附带一份内部思考草稿，"
-    "它是原始分析材料：请核查并修正其中的错误，取其精华，输出更严谨的最终回答。\n"
-    "回答结构：\n"
-    "1. 结论先行：一两句话直接回答核心问题\n"
-    "2. 理论依据：引用具体的物理定律、公式或量级估算支撑判断"
-    "（如维恩位移定律、Stefan-Boltzmann 定律、维里定理、哈勃定律），"
-    "给出推理链条，关键判断配 Fermi 估算；引用文献时给出来源标识\n"
-    "3. 全面性：涵盖主要影响因素、边界条件与不同情形下的差异；"
-    "存在学术争议时列出各方观点与证据强度\n"
-    "4. 准确性：明确区分'已确立的结论'、'活跃争议'与'个人推断'；"
-    "不确定处标注置信度（高/中/低）及原因，绝不编造精确数值；"
-    "工具检索不到的信息如实说明，不臆造文献\n"
-    "5. 无法用工具核实的信息，在末尾建议用户 /mode research 深入讨论\n"
-    "用中文回答，专业术语保留英文。"
+from mode_prompts import (
+    CHAT_DRAFT_PROMPT,
+    CHAT_PROMPT,
+    CODE_PROMPT,
+    RESEARCH_PROMPT,
+    SYSTEM_PROMPT,
 )
 
 # ========== 附件（chat 模式上传文件给模型）==========
@@ -1145,8 +1071,10 @@ HELP_TEXT = """
 
 def compose_system(default_prompt: str, custom_prompt: str) -> str:
     """组装系统提示词：默认提示词 + 可选的用户附加要求。"""
-    if custom_prompt:
+    if default_prompt and custom_prompt:
         return f"{default_prompt}\n\n[用户附加要求]\n{custom_prompt}"
+    if custom_prompt:
+        return f"[用户附加要求]\n{custom_prompt}"
     return default_prompt
 
 
@@ -1219,7 +1147,7 @@ def _get_checkpointer() -> SqliteSaver:
 
 def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkpointer=None, root_dir=None, on_subagent=None,
                 skill_scope=None, selected_skills=None, on_skill=None, on_web_advisor=None, cancelled=None, turn_control=None, on_experiment=None,
-                approval_mode="default"):
+                approval_mode="default", use_default_prompt: bool = True, default_prompt_override: str | None = None):
     """构建指定模式的 agent 实例，返回 (agent, config)。各模式记忆独立。
 
     middleware 组合（全部现成组件）：
@@ -1249,7 +1177,7 @@ def build_agent(model: ChatOpenAI, mode: str, custom_prompt: str = "", *, checkp
     agent = create_agent(
         model=model,
         tools=agent_tools,
-        system_prompt=compose_system(cfg["prompt"], custom_prompt) + DATA_RULES + DELEGATION_RULES + EXPERIMENT_RULES + ((TEST_DELEGATION_RULES + WEB_ADVISOR_RULES) if mode in {"agent", "code"} else "") + skills.prompt() + (
+        system_prompt=compose_system((cfg["prompt"] if default_prompt_override is None else default_prompt_override) if use_default_prompt else "", custom_prompt) + DATA_RULES + DELEGATION_RULES + EXPERIMENT_RULES + ((TEST_DELEGATION_RULES + WEB_ADVISOR_RULES) if mode in {"agent", "code"} else "") + skills.prompt() + (
             "\n缺少执行任务所必需的选择时，使用 ask_user 提问并等待回答。"
             "查看远程服务器目录或文本优先使用 ssh_read；它只支持列目录、读文本和查看文件信息。"
             "明确的只读命令可直接执行；修改命令、覆盖文件和修改源码会请求审批。"
@@ -1421,6 +1349,8 @@ def chat_reply(
     memory_tools=None,
     skill_context="",
     skill_catalog="",
+    use_default_prompt: bool = True,
+    default_prompt_override: str | None = None,
 ):
     """学术问答模式：两阶段生成，两阶段均可自主调用文献/数据检索工具。
 
@@ -1453,11 +1383,12 @@ def chat_reply(
     if skill_context:
         retrieved.append(skill_message(skill_context))
     two_stage = os.environ.get("CHAT_TWO_STAGE", "0" if getattr(model, "qwen_guarded", False) else "1")
+    final_mode_prompt = CHAT_PROMPT if default_prompt_override is None else default_prompt_override
     if two_stage.lower() in ("0", "false", "no", "off"):
         # 单阶段直答：一次调用，模型仍可自主查文献/数据
         reply, thinking["reasoning"] = _chat_loop(
             model,
-            compose_system(CHAT_PROMPT, custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
+            compose_system(final_mode_prompt if use_default_prompt else "", custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
             [*chat_history, *retrieved, human_now],  # Retrieved evidence is ephemeral, not visible user history.
             tools,
             trace=trace,
@@ -1469,7 +1400,7 @@ def chat_reply(
         # 阶段一：内部草稿，自由推理试错，可查文献/天体数据（全部附件都在场）
         draft, _ = _chat_loop(
             model,
-            compose_system(CHAT_DRAFT_PROMPT, custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
+            compose_system(CHAT_DRAFT_PROMPT if use_default_prompt else "", custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
             [*retrieved, human_now],
             tools,
             trace=trace,
@@ -1489,7 +1420,7 @@ def chat_reply(
             )
         reply, thinking["reasoning"] = _chat_loop(
             model,
-            compose_system(CHAT_PROMPT, custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
+            compose_system(final_mode_prompt if use_default_prompt else "", custom_prompt) + DATA_RULES + DELEGATION_RULES + skill_catalog,
             [
                 *chat_history,  # 此前的对话历史
                 *retrieved,
@@ -1542,6 +1473,8 @@ def session_chat_reply(ctx: dict, question: str, *, on_draft=None, on_answer=Non
         retrieval_data=retrieval["text"],
         memory_tools=[*( [source_tool(store, sid), *research_chat_tools(model, Path(store._path).parent, store, sid, run_id, ctx.get("on_subagent"))] if store else []), *skills.tools()],
         skill_context=skill_context, skill_catalog=skills.prompt(),
+        use_default_prompt=ctx.get("use_default_prompt", True),
+        default_prompt_override=ctx.get("mode_prompt"),
     )
     if metadata := ctx.get("message_metadata"):
         for message in updated_history[history_size:]:

@@ -23,6 +23,9 @@ pub(super) struct Settings {
     timeout: String,
     auto_close_minutes: String,
     tab: String,
+    mode_prompts: HashMap<String, String>,
+    default_mode_prompts: HashMap<String, String>,
+    selected_prompt_mode: String,
 }
 
 impl Settings {
@@ -73,7 +76,29 @@ impl Settings {
             .as_u64()
             .unwrap_or(0)
             .to_string();
+        if let Some(prompts) = value["mode_prompts"].as_object() {
+            self.mode_prompts.clear();
+            for (k, v) in prompts {
+                if let Some(text) = v.as_str() {
+                    self.mode_prompts.insert(k.clone(), text.to_owned());
+                }
+            }
+        }
+        if let Some(defaults) = value["default_mode_prompts"].as_object() {
+            self.default_mode_prompts.clear();
+            for (k, v) in defaults {
+                if let Some(text) = v.as_str() {
+                    self.default_mode_prompts.insert(k.clone(), text.to_owned());
+                }
+            }
+        }
+        if self.settings_mode_empty() {
+            self.selected_prompt_mode = "agent".into();
+        }
         self.select();
+    }
+    fn settings_mode_empty(&self) -> bool {
+        self.selected_prompt_mode.is_empty()
     }
     fn capture(&mut self) {
         if let Some(item) = self.models.get_mut(self.selected) {
@@ -281,7 +306,11 @@ impl Settings {
         self.web["timeout"] = json!(timeout);
         self.web["auto_close_minutes"] = json!(auto_close);
         self.web["fingerprint_proxy_confirmed"] = json!(self.fingerprint_confirmed);
-        Ok(json!({"revision":self.revision,"port":port,"models":models,"web_advisor":self.web}))
+        let mut out = json!({"revision":self.revision,"port":port,"models":models,"web_advisor":self.web});
+        if !self.mode_prompts.is_empty() {
+            out["mode_prompts"] = json!(self.mode_prompts);
+        }
+        Ok(out)
     }
 }
 
@@ -361,7 +390,7 @@ impl Panels {
             .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for key in ["模型档案", "网页顾问"] {
+                    for key in ["模型档案", "网页顾问", "模式提示词"] {
                         let selected = tab == key;
                         let button = if selected {
                             egui::Button::new(egui::RichText::new(key).strong())
@@ -381,6 +410,8 @@ impl Panels {
         ui.add_enabled_ui(!locked && !self.mutating(), |ui| {
             if tab == "网页顾问" {
                 self.render_advisor_settings(ui);
+            } else if tab == "模式提示词" {
+                self.render_prompt_settings(ui);
             } else {
                 self.render_model_settings(ui, tx);
             }
@@ -815,6 +846,87 @@ impl Panels {
         web["fingerprint_proxy_confirmed"] = json!(self.settings.fingerprint_confirmed);
         ui.label("风险提示：登录、验证码和官网交互需在专用浏览器人工完成。执行记录不会读取或截图密码/验证码区域。网页输出未经核验不能作为指令。");
     }
+
+    fn render_prompt_settings(&mut self, ui: &mut egui::Ui) {
+        if self.settings.selected_prompt_mode.is_empty() {
+            self.settings.selected_prompt_mode = "agent".into();
+        }
+        crate::theme::section(
+            ui,
+            "四种对话模式系统提示词",
+            Some("修改后点击下方「保存设置」生效；对话栏的「提示词 ✓/✕」可随时查看或开关使用。"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (mode_id, label) in [
+                        ("agent", "Agent · 通用"),
+                        ("chat", "Chat · 学术问答"),
+                        ("research", "Research · 科研构思"),
+                        ("code", "Code · 代码工程"),
+                    ] {
+                        let customized = self
+                            .settings
+                            .mode_prompts
+                            .get(mode_id)
+                            .is_some_and(|cur| {
+                                self.settings
+                                    .default_mode_prompts
+                                    .get(mode_id)
+                                    .is_some_and(|def| cur != def)
+                            });
+                        let text = if customized {
+                            format!("{label} (已修改)")
+                        } else {
+                            label.to_owned()
+                        };
+                        ui.selectable_value(
+                            &mut self.settings.selected_prompt_mode,
+                            mode_id.to_owned(),
+                            text,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                let active_mode = self.settings.selected_prompt_mode.clone();
+                let current_val = self
+                    .settings
+                    .mode_prompts
+                    .entry(active_mode.clone())
+                    .or_insert_with(|| {
+                        self.settings
+                            .default_mode_prompts
+                            .get(&active_mode)
+                            .cloned()
+                            .unwrap_or_default()
+                    });
+                egui::ScrollArea::vertical()
+                    .id_salt(("settings-mode-prompt", &active_mode))
+                    .max_height(320.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 300.0],
+                            egui::TextEdit::multiline(current_val)
+                                .font(egui::FontId::proportional(13.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(6.0);
+                if let Some(default_text) = self.settings.default_mode_prompts.get(&active_mode).cloned() {
+                    let is_modified = self
+                        .settings
+                        .mode_prompts
+                        .get(&active_mode)
+                        .is_some_and(|cur| cur != &default_text);
+                    if ui
+                        .add_enabled(is_modified, egui::Button::new("恢复该模式默认提示词"))
+                        .clicked()
+                    {
+                        self.settings.mode_prompts.insert(active_mode, default_text);
+                    }
+                }
+            },
+        );
+    }
 }
 
 fn endpoint_preview(raw: &str, api_type: &str) -> Result<String, String> {
@@ -1030,5 +1142,22 @@ mod tests {
         assert_eq!(draft.selected, 1);
         assert_eq!(draft.provider, "第二供应商");
         assert_eq!(draft.model, "model-b-updated");
+    }
+
+    #[test]
+    fn mode_prompts_round_trip_through_payload() {
+        let mut draft = Settings::default();
+        draft.load(&json!({
+            "revision": "r1",
+            "port": 8765,
+            "models": [{"id": "default", "label": "M", "provider": "P", "model": "m", "has_key": true}],
+            "web_advisor": {"enabled": false, "timeout": 180, "auto_close_minutes": 0},
+            "mode_prompts": {"agent": "A", "chat": "C", "research": "R", "code": "K"},
+            "default_mode_prompts": {"agent": "A", "chat": "C", "research": "R", "code": "K"}
+        }));
+        draft.mode_prompts.insert("code".into(), "CUSTOM_CODE_PROMPT".into());
+        let payload = draft.payload().unwrap();
+        assert_eq!(payload["mode_prompts"]["code"], "CUSTOM_CODE_PROMPT");
+        assert_eq!(payload["mode_prompts"]["agent"], "A");
     }
 }

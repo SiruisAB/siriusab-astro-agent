@@ -57,6 +57,36 @@ class WorkbenchProviderSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "low、high、xhigh、max、ultra"):
             self.settings.prepare(payload, self.base)
 
+    def test_mode_prompts_override_and_reset_to_default(self):
+        from mode_prompts import MODE_PROMPTS
+
+        payload = self.payload([{
+            "id": "default", "label": "模型", "provider": "测试", "model": "provider-chat",
+            "api_key": "test-key",
+        }])
+        payload["mode_prompts"] = {
+            **MODE_PROMPTS,
+            "research": "CUSTOM_RESEARCH_PROMPT",
+        }
+        prepared = self.settings.prepare(payload, self.base)
+        self.assertEqual(prepared["mode_prompts"], {"research": "CUSTOM_RESEARCH_PROMPT"})
+        self.settings.save(prepared, "initial")
+
+        effective = self.settings.mode_prompts()
+        self.assertEqual(effective["research"], "CUSTOM_RESEARCH_PROMPT")
+        self.assertEqual(effective["agent"], MODE_PROMPTS["agent"])
+
+        # Reset back to default removes override
+        pub = self.settings.public(self.base)
+        payload2 = self.payload([{
+            "id": "default", "label": "模型", "provider": "测试", "model": "provider-chat",
+            "api_key": "test-key",
+        }])
+        payload2["revision"] = pub["revision"]
+        payload2["mode_prompts"] = dict(MODE_PROMPTS)
+        prepared2 = self.settings.prepare(payload2, self.base)
+        self.assertEqual(prepared2["mode_prompts"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

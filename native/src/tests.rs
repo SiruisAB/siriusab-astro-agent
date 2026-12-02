@@ -1444,6 +1444,7 @@ fn first_launch_onboarding_explains_modes_and_supports_skipping_to_preferred_mod
             scale: 0.95,
             default_mode: "agent".into(),
             onboarding_done: false,
+            mode_prompt_disabled: Vec::new(),
         },
     );
     assert!(app.onboarding.open);
@@ -1487,6 +1488,7 @@ fn onboarding_saves_api_key_and_enters_preferred_mode() {
             scale: 0.95,
             default_mode: "agent".into(),
             onboarding_done: false,
+            mode_prompt_disabled: Vec::new(),
         },
     );
     // Drain initial RefreshState and onboarding_settings GET
@@ -1541,4 +1543,254 @@ fn onboarding_saves_api_key_and_enters_preferred_mode() {
     assert_eq!(app.mode, "code");
     assert_eq!(app.default_mode, "code");
     assert_eq!(app.profile, "default");
+}
+
+#[test]
+fn ssh_workspace_renders_tabs_terminal_and_sends_output_to_ai() {
+    use base64::Engine as _;
+
+    let (mut app, commands, events) = workbench();
+    app.panels.page = Page::Ssh;
+    let ctx = egui::Context::default();
+
+    // First frame triggers GET /api/ssh/state
+    render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    let state_id = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            CommandMessage::Api(req) if req.key == "ssh_state" => Some(req.id),
+            _ => None,
+        })
+        .expect("SSH page should load initial state");
+
+    events
+        .send(EventMessage::Api {
+            id: state_id,
+            key: "ssh_state".into(),
+            result: Ok(json!({
+                "profiles": [{
+                    "id": "gpu-node",
+                    "name": "GPU Cluster",
+                    "group": "Compute",
+                    "host": "gpu01.internal",
+                    "port": 22,
+                    "username": "astro",
+                    "auth_type": "key",
+                    "key_path": "~/.ssh/id_ed25519",
+                    "remember_secret": true,
+                    "has_saved_password": false,
+                    "has_saved_passphrase": false
+                }],
+                "snippets": [{
+                    "id": "gpu-smi",
+                    "group": "Monitor",
+                    "name": "GPU Status",
+                    "command": "nvidia-smi",
+                    "auto_enter": true
+                }],
+                "tabs": [{
+                    "tab_id": "tab-1",
+                    "profile_id": "gpu-node",
+                    "title": "GPU Cluster",
+                    "host": "gpu01.internal",
+                    "port": 22,
+                    "username": "astro",
+                    "auth_type": "key",
+                    "cols": 100,
+                    "rows": 30,
+                    "status": "connected",
+                    "error": "",
+                    "remote_cwd": "/home/astro"
+                }]
+            })),
+        })
+        .unwrap();
+    app.receive_events();
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode("CUDA_ERROR: out of memory\r\n");
+    events
+        .send(EventMessage::SshWs {
+            tab_id: "tab-1".into(),
+            event: json!({"kind": "output", "data_b64": encoded, "seq": 1}),
+        })
+        .unwrap();
+    app.receive_events();
+
+    render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    let tab = app.panels.ssh.tabs.get("tab-1").expect("active tab exists");
+    assert_eq!(tab.term.line_text(0), "CUDA_ERROR: out of memory");
+
+    // Simulate clicking "输出发给 AI" handoff
+    app.panels.ssh.send_to_ai_pending = Some(format!(
+        "以下是远程服务器 `{}` 的终端输出，请帮我分析：\n```\n{}\n```\n",
+        tab.title(),
+        tab.term.tail_text(10)
+    ));
+    render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    assert_eq!(app.panels.page, Page::Conversation);
+    assert!(app.prompt.contains("CUDA_ERROR: out of memory"));
+}
+
+#[test]
+fn ssh_import_reveals_servers_in_toolbar_sidebar_and_welcome_view() {
+    let (mut app, commands, events) = workbench();
+    app.panels.page = Page::Ssh;
+    app.panels.ssh.show_left = false;
+    app.panels.ssh.profile_draft.editing = true;
+    app.panels.ssh.server_filter = "stale".into();
+    let ctx = egui::Context::default();
+
+    render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    let state_id = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            CommandMessage::Api(req) if req.key == "ssh_state" => Some(req.id),
+            _ => None,
+        })
+        .expect("initial ssh_state");
+
+    events
+        .send(EventMessage::Api {
+            id: state_id,
+            key: "ssh_state".into(),
+            result: Ok(json!({"profiles": [], "snippets": [], "tabs": []})),
+        })
+        .unwrap();
+    app.receive_events();
+
+    let import_id = app.panels.next_request_id("ssh_import");
+    events
+        .send(EventMessage::Api {
+            id: import_id,
+            key: "ssh_import".into(),
+            result: Ok(json!({
+                "added": 2,
+                "skipped": 0,
+                "state": {
+                    "profiles": [
+                        {"id": "gpu-a", "name": "GPU Node A", "group": "SSH Config 导入", "host": "10.0.0.10", "port": 22, "username": "lee", "auth_type": "key"},
+                        {"id": "gpu-b", "name": "GPU Node B", "group": "SSH Config 导入", "host": "10.0.0.11", "port": 22, "username": "lee", "auth_type": "key"}
+                    ],
+                    "snippets": [],
+                    "tabs": []
+                }
+            })),
+        })
+        .unwrap();
+    app.receive_events();
+
+    assert!(app.panels.ssh.show_left);
+    assert!(!app.panels.ssh.profile_draft.editing);
+    assert!(app.panels.ssh.server_filter.is_empty());
+
+    let out = render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    assert!(painted_text(&out, "选择服务器 (2) ▾"));
+    assert!(painted_text(&out, "GPU Node A"));
+    assert!(painted_text(&out, "GPU Node B"));
+
+    // Drag the left SSH splitter right by 48 px across frames and verify left_width tracks smoothly.
+    app.panels.ssh.left_width = 248.0;
+    let before = render_test_frame(&mut app, &ctx, [1280.0, 800.0], vec![]);
+    let (splitter_x, splitter_y) = before
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points: [a, b], .. }
+                if (a.x - b.x).abs() < 0.5 && (b.y - a.y).abs() > 300.0 && a.x > 300.0 =>
+            {
+                Some((a.x, (a.y + b.y) * 0.5))
+            }
+            _ => None,
+        })
+        .expect("SSH splitter vertical line should be rendered");
+    // Left server labels must be clipped strictly to the left of the splitter.
+    let gpu_pos = painted_text_position(&before, "GPU Node A").expect("GPU Node A painted");
+    assert!(gpu_pos.x < splitter_x);
+
+    render_test_frame(
+        &mut app,
+        &ctx,
+        [1280.0, 800.0],
+        vec![
+            egui::Event::PointerMoved(egui::pos2(splitter_x, splitter_y)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(splitter_x, splitter_y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    render_test_frame(
+        &mut app,
+        &ctx,
+        [1280.0, 800.0],
+        vec![egui::Event::PointerMoved(egui::pos2(splitter_x + 48.0, splitter_y))],
+    );
+    render_test_frame(
+        &mut app,
+        &ctx,
+        [1280.0, 800.0],
+        vec![egui::Event::PointerButton {
+            pos: egui::pos2(splitter_x + 48.0, splitter_y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        app.panels.ssh.left_width > 248.0,
+        "expected left_width > 248.0 after drag, got {}",
+        app.panels.ssh.left_width
+    );
+}
+
+#[test]
+fn composer_prompt_button_opens_viewer_and_toggles_use_default_prompt() {
+    let (mut app, commands, events) = workbench();
+    app.profile = "p1".into();
+    app.profiles = vec![json!({"id": "p1", "provider": "OpenAI", "model": "gpt-4o"})];
+    events
+        .send(EventMessage::State {
+            mode: "agent".into(),
+            value: json!({
+                "profiles": app.profiles,
+                "sessions": [],
+                "projects": {},
+                "workspace_path": "/tmp/ws",
+                "mode_prompts": {
+                    "agent": "AGENT_DEFAULT_PROMPT_BODY",
+                    "chat": "CHAT_DEFAULT_PROMPT_BODY",
+                    "research": "RESEARCH_DEFAULT_PROMPT_BODY",
+                    "code": "CODE_DEFAULT_PROMPT_BODY"
+                }
+            }),
+        })
+        .unwrap();
+    app.receive_events();
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let size = [1100.0, 800.0];
+    let out = render_test_frame(&mut app, &ctx, size, vec![]);
+    let btn_pos = painted_text_position(&out, "提示词 ✓").expect("prompt toggle visible");
+    let out = click_test_position(&mut app, &ctx, size, btn_pos);
+    assert!(app.prompt_viewer_open);
+    assert!(painted_text(&out, "AGENT_DEFAULT_PROMPT_BODY"));
+
+    // Toggle off default prompt for agent mode, then send a prompt
+    let chk_pos = painted_text_position(&out, "在「Agent」模式中启用默认系统提示词")
+        .expect("checkbox visible");
+    let out = click_test_position(&mut app, &ctx, size, chk_pos);
+    assert!(!app.is_mode_prompt_enabled("agent"));
+    assert!(app.is_mode_prompt_enabled("chat"));
+    assert!(painted_text(&out, "提示词 ✕"));
+
+    app.prompt = "hello without mode prompt".into();
+    app.send_prompt();
+    let payload = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            CommandMessage::StartTurn(p) => Some(p),
+            _ => None,
+        })
+        .expect("StartTurn payload");
+    assert_eq!(payload["use_default_prompt"], false);
 }

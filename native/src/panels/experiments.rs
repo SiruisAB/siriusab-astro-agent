@@ -500,11 +500,36 @@ mod tests {
                 .any(|(key, value)| key == "scope" && value == "session")
         );
         experiments.scope = "session".into();
-        assert!(
+        assert_eq!(
             experiments
                 .query("agent", "session-1")
                 .iter()
-                .any(|(key, value)| key == "sid" && value == "session-1")
+                .find(|(k, _)| k == "sid")
+                .map(|(_, v)| v.as_str()),
+            Some("session-1")
         );
+    }
+
+    #[test]
+    fn experiments_page_requests_list_once_and_stops_spinner() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut panels = Panels::default();
+        panels.page = Page::Experiments;
+
+        panels.ensure_page(&tx);
+        let req = match rx.try_recv().expect("initial experiment_list request") {
+            CommandMessage::Api(req) => req,
+            _ => panic!("expected api request"),
+        };
+        assert_eq!(req.key, "experiment_list");
+
+        // Subsequent frames while in-flight or after completion must not re-request every frame.
+        panels.ensure_page(&tx);
+        assert!(rx.try_recv().is_err());
+
+        panels.receive(req.id, req.key, Ok(json!([])), &tx);
+        assert!(!panels.loading("experiment_list"));
+        panels.ensure_page(&tx);
+        assert!(rx.try_recv().is_err());
     }
 }

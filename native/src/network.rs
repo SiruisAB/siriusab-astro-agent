@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -51,6 +52,33 @@ pub enum CommandMessage {
     Decision(Value),
     Api(ApiRequest),
     Stop,
+    SshConnectWs {
+        tab_id: String,
+    },
+    SshInput {
+        tab_id: String,
+        data: String,
+    },
+    SshResize {
+        tab_id: String,
+        cols: usize,
+        rows: usize,
+    },
+    SshDisconnectWs {
+        tab_id: String,
+    },
+    PickSshKey,
+    SftpUploadDialog {
+        id: u64,
+        tab_id: String,
+        remote_dir: String,
+    },
+    SftpDownloadDialog {
+        id: u64,
+        tab_id: String,
+        remote_path: String,
+        filename: String,
+    },
 }
 
 pub enum EventMessage {
@@ -90,6 +118,15 @@ pub enum EventMessage {
         key: String,
         result: Result<Value, String>,
     },
+    SshWs {
+        tab_id: String,
+        event: Value,
+    },
+    SshWsClosed {
+        tab_id: String,
+        error: Option<String>,
+    },
+    SshKeyPicked(Option<String>),
 }
 
 pub const ATTACHMENT_LIMIT: usize = 8;
@@ -143,6 +180,11 @@ enum SocketCommand {
     Stop,
 }
 
+enum SshSocketCmd {
+    Send(Value),
+    Close,
+}
+
 pub fn start(
     root: PathBuf,
     context: eframe::egui::Context,
@@ -154,10 +196,11 @@ pub fn start(
         context,
     };
     let active_socket = Arc::new(Mutex::new(None::<Sender<SocketCommand>>));
+    let ssh_sockets = Arc::new(Mutex::new(HashMap::<String, Sender<SshSocketCmd>>::new()));
 
     thread::Builder::new()
         .name("astro-native-network".to_owned())
-        .spawn(move || run_worker(root, command_rx, event_tx, active_socket))
+        .spawn(move || run_worker(root, command_rx, event_tx, active_socket, ssh_sockets))
         .expect("start native network worker");
 
     (command_tx, event_rx)
@@ -168,6 +211,7 @@ fn run_worker(
     commands: Receiver<CommandMessage>,
     events: EventSender,
     active_socket: Arc<Mutex<Option<Sender<SocketCommand>>>>,
+    ssh_sockets: Arc<Mutex<HashMap<String, Sender<SshSocketCmd>>>>,
 ) {
     let mut base_url = match start_or_reuse_backend(&root, &events) {
         Ok(base_url) => base_url,
@@ -419,6 +463,95 @@ fn run_worker(
             }
             CommandMessage::Stop => {
                 send_socket_command(&active_socket, SocketCommand::Stop);
+            }
+            CommandMessage::SshConnectWs { tab_id } => {
+                if let Ok(mut map) = ssh_sockets.lock() {
+                    if let Some(old) = map.remove(&tab_id) {
+                        let _ = old.send(SshSocketCmd::Close);
+                    }
+                }
+                let (ws_tx, ws_rx) = mpsc::channel();
+                if let Ok(mut map) = ssh_sockets.lock() {
+                    map.insert(tab_id.clone(), ws_tx);
+                }
+                let map_ref = Arc::clone(&ssh_sockets);
+                let event_tx = events.clone();
+                let origin_header = base_url.clone();
+                let ws_url = format!(
+                    "{}/api/ssh/ws/{}",
+                    base_url.replacen("http://", "ws://", 1),
+                    crate::panels::segment(&tab_id)
+                );
+                if let Err(error) = thread::Builder::new()
+                    .name(format!("astro-ssh-ws-{tab_id}"))
+                    .spawn(move || run_ssh_ws(tab_id, ws_url, origin_header, event_tx, map_ref, ws_rx))
+                {
+                    let _ = events.send(EventMessage::Error(format!("无法启动 SSH 终端流：{error}")));
+                }
+            }
+            CommandMessage::SshInput { tab_id, data } => {
+                send_ssh_cmd(&ssh_sockets, &tab_id, SshSocketCmd::Send(json!({"kind": "input", "data": data})));
+            }
+            CommandMessage::SshResize { tab_id, cols, rows } => {
+                send_ssh_cmd(&ssh_sockets, &tab_id, SshSocketCmd::Send(json!({"kind": "resize", "cols": cols, "rows": rows})));
+            }
+            CommandMessage::SshDisconnectWs { tab_id } => {
+                if let Ok(mut map) = ssh_sockets.lock() {
+                    if let Some(tx) = map.remove(&tab_id) {
+                        let _ = tx.send(SshSocketCmd::Close);
+                    }
+                }
+            }
+            CommandMessage::PickSshKey => {
+                let events = events.clone();
+                let _ = thread::Builder::new()
+                    .name("astro-pick-ssh-key".into())
+                    .spawn(move || {
+                        let picked = choose_single_file("选择 SSH 私钥文件").ok().flatten();
+                        let _ = events.send(EventMessage::SshKeyPicked(
+                            picked.map(|p| p.to_string_lossy().into_owned()),
+                        ));
+                    });
+            }
+            CommandMessage::SftpUploadDialog {
+                id,
+                tab_id,
+                remote_dir,
+            } => {
+                let client = client.clone();
+                let base = base_url.clone();
+                let events = events.clone();
+                let _ = thread::Builder::new()
+                    .name("astro-sftp-upload".into())
+                    .spawn(move || {
+                        let result = sftp_upload_dialog(&client, &base, &tab_id, &remote_dir);
+                        let _ = events.send(EventMessage::Api {
+                            id,
+                            key: format!("ssh_sftp_upload:{tab_id}"),
+                            result,
+                        });
+                    });
+            }
+            CommandMessage::SftpDownloadDialog {
+                id,
+                tab_id,
+                remote_path,
+                filename,
+            } => {
+                let client = client.clone();
+                let base = base_url.clone();
+                let events = events.clone();
+                let _ = thread::Builder::new()
+                    .name("astro-sftp-download".into())
+                    .spawn(move || {
+                        let result =
+                            sftp_download_dialog(&client, &base, &tab_id, &remote_path, &filename);
+                        let _ = events.send(EventMessage::Api {
+                            id,
+                            key: format!("ssh_sftp_download:{tab_id}"),
+                            result,
+                        });
+                    });
             }
         }
     }
@@ -903,6 +1036,8 @@ fn health(client: &Client, base_url: &str) -> Result<Health, String> {
                 "approval_modes",
                 "message_details_v1",
                 "agent_attachments",
+                "ssh_workbench_v1",
+                "mode_prompts_v1",
             ]
             .iter()
             .all(|required| {
@@ -1070,6 +1205,234 @@ fn open_turn(
     }
 
     Ok(())
+}
+
+fn send_ssh_cmd(
+    ssh_sockets: &Arc<Mutex<HashMap<String, Sender<SshSocketCmd>>>>,
+    tab_id: &str,
+    cmd: SshSocketCmd,
+) {
+    if let Ok(map) = ssh_sockets.lock() {
+        if let Some(tx) = map.get(tab_id) {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+fn run_ssh_ws(
+    tab_id: String,
+    ws_url: String,
+    origin_header: String,
+    events: EventSender,
+    ssh_sockets: Arc<Mutex<HashMap<String, Sender<SshSocketCmd>>>>,
+    ws_rx: Receiver<SshSocketCmd>,
+) {
+    let mut request = match ws_url.into_client_request() {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = events.send(EventMessage::SshWsClosed {
+                tab_id,
+                error: Some(format!("SSH 终端地址无效：{err}")),
+            });
+            return;
+        }
+    };
+    if let Ok(origin) = HeaderValue::from_str(&origin_header) {
+        request.headers_mut().insert("Origin", origin);
+    }
+    let (mut socket, _) = match tungstenite::connect(request) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Ok(mut map) = ssh_sockets.lock() {
+                map.remove(&tab_id);
+            }
+            let _ = events.send(EventMessage::SshWsClosed {
+                tab_id,
+                error: Some(format!("连接 SSH 终端 WebSocket 失败：{err}")),
+            });
+            return;
+        }
+    };
+    if let Err(err) = set_ssh_read_timeout(&mut socket) {
+        if let Ok(mut map) = ssh_sockets.lock() {
+            map.remove(&tab_id);
+        }
+        let _ = events.send(EventMessage::SshWsClosed {
+            tab_id,
+            error: Some(err),
+        });
+        return;
+    }
+
+    let mut close_err: Option<String> = None;
+    'outer: loop {
+        for cmd in ws_rx.try_iter() {
+            match cmd {
+                SshSocketCmd::Send(val) => {
+                    if let Err(err) = socket.send(Message::Text(val.to_string().into())) {
+                        close_err = Some(format!("发送终端输入失败：{err}"));
+                        break 'outer;
+                    }
+                }
+                SshSocketCmd::Close => {
+                    let _ = socket.close(None);
+                    break 'outer;
+                }
+            }
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if let Ok(event) = serde_json::from_str::<Value>(text.as_ref()) {
+                    let closed = event["kind"].as_str() == Some("closed");
+                    let _ = events.send(EventMessage::SshWs {
+                        tab_id: tab_id.clone(),
+                        event,
+                    });
+                    if closed {
+                        break;
+                    }
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) | Ok(Message::Binary(_)) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(8));
+            }
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
+            Err(error) => {
+                close_err = Some(format!("SSH 终端流中断：{error}"));
+                break;
+            }
+        }
+    }
+    if let Ok(mut map) = ssh_sockets.lock() {
+        map.remove(&tab_id);
+    }
+    let _ = events.send(EventMessage::SshWsClosed {
+        tab_id,
+        error: close_err,
+    });
+}
+
+fn set_ssh_read_timeout(socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>) -> Result<(), String> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .map_err(|_| "设置 SSH 终端读取超时失败".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+fn choose_single_file(title: &str) -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pwsh = pwsh_executable()?;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.OpenFileDialog; $dialog.Title = $env:ASTRO_PICK_TITLE; $dialog.CheckFileExists = $true; if ($dialog.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Write($dialog.FileName) }";
+        let output = Command::new(pwsh)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .env("ASTRO_PICK_TITLE", title)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|_| "无法打开文件选择器".to_owned())?;
+        if !output.status.success() {
+            return Err("文件选择器未能打开".into());
+        }
+        let path = String::from_utf8(output.stdout).map_err(|_| "文件路径编码无效".to_owned())?;
+        Ok((!path.trim().is_empty()).then(|| PathBuf::from(path.trim())))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Err("当前文件选择器仅支持 Windows".into())
+    }
+}
+
+fn choose_save_file(filename: &str) -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pwsh = pwsh_executable()?;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.SaveFileDialog; $dialog.FileName = $env:ASTRO_SAVE_FILENAME; $dialog.OverwritePrompt = $true; if ($dialog.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Write($dialog.FileName) }";
+        let output = Command::new(pwsh)
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .env("ASTRO_SAVE_FILENAME", filename)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|_| "无法打开保存对话框".to_owned())?;
+        if !output.status.success() {
+            return Err("保存对话框未能打开".into());
+        }
+        let path = String::from_utf8(output.stdout).map_err(|_| "文件路径编码无效".to_owned())?;
+        Ok((!path.trim().is_empty()).then(|| PathBuf::from(path.trim())))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = filename;
+        Err("当前保存对话框仅支持 Windows".into())
+    }
+}
+
+fn sftp_upload_dialog(
+    client: &Client,
+    base: &str,
+    tab_id: &str,
+    remote_dir: &str,
+) -> Result<Value, String> {
+    let paths = choose_attachment_files()?;
+    if paths.is_empty() {
+        return Ok(json!({"cancelled": true}));
+    }
+    let url = format!(
+        "{base}/api/ssh/tabs/{}/sftp/upload-local",
+        crate::panels::segment(tab_id)
+    );
+    let mut uploaded = Vec::new();
+    for p in paths {
+        let res = post_json(
+            client,
+            base,
+            &url,
+            json!({
+                "local_path": p.to_string_lossy(),
+                "remote_dir": remote_dir,
+            }),
+        )?;
+        uploaded.push(res);
+    }
+    Ok(json!({"ok": true, "count": uploaded.len(), "files": uploaded}))
+}
+
+fn sftp_download_dialog(
+    client: &Client,
+    base: &str,
+    tab_id: &str,
+    remote_path: &str,
+    filename: &str,
+) -> Result<Value, String> {
+    let Some(dst) = choose_save_file(filename)? else {
+        return Ok(json!({"cancelled": true}));
+    };
+    let url = format!(
+        "{base}/api/ssh/tabs/{}/sftp/download-local",
+        crate::panels::segment(tab_id)
+    );
+    post_json(
+        client,
+        base,
+        &url,
+        json!({
+            "remote_path": remote_path,
+            "local_path": dst.to_string_lossy(),
+        }),
+    )
 }
 
 fn is_terminal_turn_event(event: &Value) -> bool {

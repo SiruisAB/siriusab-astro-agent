@@ -4,6 +4,7 @@ mod experiments;
 mod files_skills;
 mod memory;
 mod settings;
+pub mod ssh;
 
 use crate::{
     network::{ApiAction, ApiRequest, CommandMessage},
@@ -28,11 +29,12 @@ pub enum Page {
     Experiments,
     Subagents,
     Advisor,
+    Ssh,
     Settings,
     Activity,
 }
 
-pub const PAGES: [(Page, &str); 10] = [
+pub const PAGES: [(Page, &str); 11] = [
     (Page::Conversation, "对话"),
     (Page::Files, "工作区文件"),
     (Page::Skills, "技能"),
@@ -41,6 +43,7 @@ pub const PAGES: [(Page, &str); 10] = [
     (Page::Experiments, "实验记录"),
     (Page::Subagents, "子 Agent"),
     (Page::Advisor, "网页顾问"),
+    (Page::Ssh, "远程终端 (SSH)"),
     (Page::Settings, "设置"),
     (Page::Activity, "执行记录"),
 ];
@@ -67,6 +70,7 @@ pub struct Panels {
     knowledge: memory::Knowledge,
     experiments: experiments::Experiments,
     advisor: advisor::Advisor,
+    pub ssh: ssh::SshWorkspace,
 }
 
 impl Default for Panels {
@@ -93,18 +97,21 @@ impl Default for Panels {
             knowledge: Default::default(),
             experiments: experiments::Experiments::new(),
             advisor: Default::default(),
+            ssh: Default::default(),
         }
     }
 }
 
 impl Panels {
     pub fn reset_project(&mut self) {
-        // Keep request identifiers monotonic so responses from the previous project cannot match.
+        // Keep request identifiers monotonic and preserve active SSH tabs across local project switches.
         let counter = self.counter;
         let file_pane = self.file_pane;
+        let ssh = std::mem::take(&mut self.ssh);
         *self = Self::default();
         self.counter = counter;
         self.file_pane = file_pane;
+        self.ssh = ssh;
     }
 
     pub fn wants_live_update(&self) -> bool {
@@ -185,6 +192,13 @@ impl Panels {
     }
     fn session_path(&self, suffix: &str) -> String {
         format!("/api/sessions/{}/{}", segment(&self.sid), suffix)
+    }
+    pub fn next_request_id(&mut self, key: &str) -> u64 {
+        self.counter += 1;
+        let id = self.counter;
+        self.pending.insert(key.into(), (id, false));
+        self.error.clear();
+        id
     }
     fn request(
         &mut self,
@@ -278,12 +292,23 @@ impl Panels {
                     self.advisor.preview = false;
                     self.advisor.texture = None;
                 }
+                if key.starts_with("ssh_") {
+                    self.handle_ssh_api_result(&key, &Err(error.clone()), tx);
+                    if !key.starts_with("ssh_sftp_list:") {
+                        self.error = error;
+                    }
+                    return false;
+                }
                 self.error = error;
                 return false;
             }
         };
         if value["cancelled"] == true {
             self.notice = "操作已取消".into();
+            return false;
+        }
+        if key.starts_with("ssh_") {
+            self.handle_ssh_api_result(&key, &Ok(value), tx);
             return false;
         }
         let mut refresh = false;
@@ -578,7 +603,7 @@ impl Panels {
             Page::Settings => "settings",
             Page::Memory => "memory",
             Page::Knowledge => "knowledge",
-            Page::Experiments => "experiments",
+            Page::Experiments => "experiment_list",
             Page::Subagents => "subagents",
             Page::Advisor => "advisor_browser",
             _ => return,
@@ -623,6 +648,7 @@ impl Panels {
 fn global_key(key: &str) -> bool {
     key.starts_with("settings")
         || key.starts_with("skill")
+        || key.starts_with("ssh")
         || key == "official"
         || key == "files"
         || key.starts_with("files:")
