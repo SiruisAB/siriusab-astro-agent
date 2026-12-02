@@ -34,16 +34,19 @@ from model_endpoints import model_identity, resolve_endpoint
 from runtime_loader import RUNTIME
 from hitl import normalize_interrupt, pending_interrupts, resume_values, validate_response
 from taskstore import TaskStore
-from knowledge_store import KnowledgeChanged, KnowledgeStore
-from memory_retrieval import MemorySearch, resolve_source
+from knowledge_store import KnowledgeStore
+from workbench_routes import register_experiment_routes, register_memory_routes, register_ssh_routes
+from audit_log import AuditLog
+from contracts import build_api_schema
+from doctor import run_doctor
 from prompt_layers import prepare_retrieval, retrieval_message
 from subagent_store import SubagentStore
 from approval_policy import file_fingerprint, file_preview
 from skill_store import MAX_ARCHIVE, SkillChanged, SkillStore, import_official, official_catalog
 from web_advisor import WebAdvisorStore
-from web_browser_controls import connection_status, open_login_browser, view_job
+from web_browser_controls import connection_status, open_login_browser
 from turn_control import TurnControl, TurnStopped
-from experiment_store import ExperimentStore, ExperimentChanged, digest as experiment_digest, encoded as experiment_json
+from experiment_store import ExperimentStore
 from workspace_projects import WorkspaceProjects
 from approval_policy import APPROVAL_MODES
 from ssh_store import SshStore
@@ -116,6 +119,7 @@ class LiveTurn:
         self.closed = threading.Event()
         self.save_pending = None
         self.before_resume = None
+        self.on_audit = None
         self.cached_answers = {}
         self.cached_requests = {}
         self.root_dir = None
@@ -297,6 +301,14 @@ class LiveTurn:
                     continue
                 if self.before_resume:
                     self.before_resume()
+                if self.on_audit:
+                    for item in requests:
+                        if item.get("type") != "approval":
+                            continue
+                        ans = answers[item["id"]]
+                        decisions = ans.get("decisions") if isinstance(ans, dict) and "decisions" in ans else [ans]
+                        for act, dec in zip(item.get("actions", []), decisions):
+                            self.on_audit(act, dec)
                 return resume_values(items, [answers[request["id"]] for request in requests])
         raise TurnDisconnected
 
@@ -639,10 +651,27 @@ async def _read_decisions(socket, turn):
     await asyncio.to_thread(turn.control.stop)
 
 
-async def _stream_turn(socket, args):
+async def _stream_turn(socket, args, *, audit=None):
     turn = LiveTurn()
-    store, sid = args[:2]
+    store, sid, mode, _name, profile = args[:5]
     turn.emit("session", id=sid)
+    if audit is not None:
+        secret = profile.get("api_key")
+        secrets = [secret] if isinstance(secret, str) and len(secret) >= 8 and secret != "not-needed" else []
+
+        def _audit_approval(act, dec):
+            tool_name = str(act.get("name", ""))
+            tool_args = act.get("args", {})
+            decision_type = str(dec.get("type", "approve"))
+            cat = "shell" if "shell" in tool_name.lower() or "powershell" in tool_name.lower() else (
+                "fs" if any(k in tool_name.lower() for k in ("file", "write", "edit", "delete")) else "other"
+            )
+            target = str(tool_args.get("command") or tool_args.get("file_path") or tool_args.get("path") or tool_args)[:400]
+            outcome = {"approve": "approved", "edit": "edited", "reject": "rejected"}.get(decision_type, decision_type)
+            with suppress(Exception):
+                audit.record(category=cat, action=tool_name, target=target, outcome=outcome, mode=mode, session_id=sid, secrets=secrets)
+
+        turn.on_audit = _audit_approval
     def archive_supplement(identifier, text):
         from langchain_core.messages import HumanMessage
         store.archive_messages(sid, [HumanMessage(content=text, id="steer-"+identifier,
@@ -695,7 +724,7 @@ async def _advisor_autoclose(root):
 
 def _source_revision():
     files = ("workspace.py", "workspace_projects.py", "chatstore.py", "approval_policy.py", "turn_control.py",
-             "main.py", "mode_prompts.py", "tools.py", "workbench_usage.py", "workbench_settings.py", "ssh_store.py", "ssh_manager.py")
+             "main.py", "mode_prompts.py", "tools.py", "workbench_usage.py", "workbench_settings.py", "ssh_store.py", "ssh_manager.py", "storage_base.py", "attachments.py", "audit_log.py", "doctor.py", "contracts/__init__.py", "contracts/schemas.py", "workbench_routes/__init__.py", "workbench_routes/experiment_routes.py", "workbench_routes/memory_routes.py", "workbench_routes/ssh_routes.py")
     digest = hashlib.sha256()
     for name in files:
         digest.update((ROOT / name).read_bytes())
@@ -738,6 +767,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     skills = SkillStore(root)
     web_advisors = WebAdvisorStore(root)
     experiments = ExperimentStore(root)
+    audit = AuditLog(root)
     browser_controls = asyncio.Lock()
     running = asyncio.Lock()
     routes = web.RouteTableDef()
@@ -748,92 +778,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             raise web.HTTPBadRequest(text="未知模式")
         return mode
 
-    def experiment_owner(request):
-        mode = read_mode(request)
-        sid = request.query.get("sid", "")
-        if sid and not stores[mode].get_title(sid):
-            raise web.HTTPNotFound(text="实验所属会话不存在")
-        scope = request.query.get("scope", "session")
-        if scope not in {"session","project"}: raise web.HTTPBadRequest(text="实验范围不正确")
-        return mode, sid, scope == "project"
-
-    def experiment_error(exc):
-        if isinstance(exc, LookupError): return web.HTTPNotFound(text=str(exc))
-        if isinstance(exc, ExperimentChanged): return web.HTTPConflict(text=str(exc))
-        return web.HTTPBadRequest(text=str(exc))
-
-    def experiment_response(request, record):
-        if request.query.get("display") == "1":
-            spec, outcome = record["spec"], record["outcome"]
-            display = {field: experiment_json(spec[field]) for field in ("parameters", "units", "seed")}
-            if outcome:
-                display["metrics"] = experiment_json(outcome["metrics"])
-            record = {**record, "display": display}
-        return web.json_response(record)
-
-    @routes.get("/api/experiments")
-    async def experiment_list(request):
-        mode, sid, all_project = experiment_owner(request)
-        return web.json_response(await asyncio.to_thread(experiments.list, mode, sid, all_project=all_project))
-
-    @routes.post("/api/experiments")
-    async def experiment_create(request):
-        mode, sid, _ = experiment_owner(request)
-        if running.locked(): raise web.HTTPConflict(text="请先结束当前任务，再冻结实验基线")
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict) or set(payload) - {"spec","parent_id","request_id"}:
-                raise ValueError("实验创建格式不正确")
-            identifier = payload.get("request_id")
-            if not isinstance(identifier, str) or not 1 <= len(identifier) <= 64 or not all(c.isalnum() or c in "_-" for c in identifier):
-                raise ValueError("需要有效的实验创建标识")
-            parent = payload.get("parent_id")
-            if parent is not None and not isinstance(parent, str): raise ValueError("父实验标识不正确")
-            async with running:
-                result = await asyncio.to_thread(experiments.create, payload.get("spec"), mode, sid, parent_id=parent,
-                                                operation_key=experiment_digest(["ui",mode,sid,identifier]))
-            return experiment_response(request, result)
-        except (ValueError, LookupError, OSError) as exc:
-            raise experiment_error(exc) from exc
-
-    @routes.get("/api/experiments/{eid}")
-    async def experiment_detail(request):
-        mode, sid, all_project = experiment_owner(request)
-        try:
-            result = await asyncio.to_thread(experiments.get, request.match_info["eid"], mode, sid, all_project=all_project)
-            return experiment_response(request, result)
-        except (ValueError, LookupError, OSError) as exc: raise experiment_error(exc) from exc
-
-    @routes.get("/api/experiments/{eid}/check")
-    async def experiment_check(request):
-        mode, sid, all_project = experiment_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(experiments.check, request.match_info["eid"], mode, sid, all_project=all_project))
-        except (ValueError, LookupError, OSError) as exc: raise experiment_error(exc) from exc
-
-    @routes.get("/api/experiments/{eid}/export")
-    async def experiment_export(request):
-        mode, sid, all_project = experiment_owner(request)
-        try:
-            identifier = request.match_info["eid"]
-            blob = await asyncio.to_thread(experiments.export, identifier, mode, sid, all_project=all_project)
-            return web.Response(body=blob, content_type="application/zip", headers={"Content-Disposition":f'attachment; filename="experiment-{identifier}.zip"'})
-        except (ValueError, LookupError, OSError) as exc: raise experiment_error(exc) from exc
-
-    @routes.post("/api/experiments/{eid}/{action:start|finish}")
-    async def experiment_update(request):
-        mode, sid, _ = experiment_owner(request)
-        if running.locked(): raise web.HTTPConflict(text="请先结束当前任务，再登记实验状态")
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict) or set(payload) - {"revision","acknowledged","result"} or payload.get("acknowledged") is not True:
-                raise ValueError("需要明确确认此操作仅登记状态，不执行或停止实验进程")
-            async with running:
-                args = (request.match_info["eid"],mode,sid,payload.get("revision"))
-                result = await asyncio.to_thread(experiments.start, *args) if request.match_info["action"] == "start" else await asyncio.to_thread(experiments.finish, *args, payload.get("result"))
-            return experiment_response(request, result)
-        except (ValueError, LookupError, OSError) as exc: raise experiment_error(exc) from exc
-
+    register_experiment_routes(routes, running, experiments, stores, read_mode)
     @routes.get("/")
     async def index(request):
         return web.FileResponse(ASSETS / "index.html")
@@ -841,9 +786,41 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     @routes.get("/api/health")
     async def health(request):
         return web.json_response({"service": "astro-agent-workbench", "protocol": 2,
+                                  "primary_frontend": "rust-native",
+                                  "fallback_frontend": "web-ui",
                                   "workspace": str(root), "engine": RUNTIME.snapshot(),
-                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments", "ssh_workbench_v1", "mode_prompts_v1"],
+                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments", "ssh_workbench_v1", "mode_prompts_v1", "audit_log_v1", "api_schema_v1"],
                                   "pid": os.getpid(), "source_changed": _source_revision() != source_revision})
+
+    @routes.get("/health")
+    async def root_health(request):
+        diag = await asyncio.to_thread(run_doctor, root, port=request.url.port or 8765, probe_endpoints=False)
+        store_checks = {k: stores[k].integrity_check() for k in stores}
+        return web.json_response({
+            "service": "astro-agent-workbench",
+            "protocol": 2,
+            "primary_frontend": "rust-native",
+            "fallback_frontend": "web-ui",
+            "workspace": str(root),
+            "engine": RUNTIME.snapshot(),
+            "ok": diag["ok"] and all(ok for ok, _ in store_checks.values()),
+            "stores": {k: {"ok": ok, "detail": detail} for k, (ok, detail) in store_checks.items()},
+            "checks": diag["checks"],
+            "pid": os.getpid(),
+            "source_changed": _source_revision() != source_revision,
+        })
+
+    @routes.get("/api/schema")
+    async def api_schema(request):
+        return web.json_response(build_api_schema())
+
+    @routes.get("/api/audit")
+    async def api_audit(request):
+        raw_limit = request.query.get("limit", "100")
+        limit = int(raw_limit) if raw_limit.isdigit() else 100
+        category = request.query.get("category") or None
+        items = await asyncio.to_thread(audit.recent, limit=limit, category=category)
+        return web.json_response({"items": items, "count": len(items)})
 
     @routes.get("/api/projects")
     async def project_list(request):
@@ -921,6 +898,8 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             payload = await request.json()
             result = await asyncio.to_thread(skills.set_enabled, request.match_info["name"], payload.get("enabled"),
                                             payload.get("checksum"), payload.get("revision"))
+            await asyncio.to_thread(audit.record, category="skill", action="toggle_skill", target=request.match_info["name"],
+                                    outcome="executed", summary=f"enabled={bool(payload.get('enabled'))}")
             return web.json_response(result)
         except SkillChanged as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
@@ -965,6 +944,8 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
                         if identity != model_identity(record["model"]):
                             raise SettingsChanged("待处理任务仍在使用该模型，请先完成或放弃本轮，再更改模型 ID、URL、接口类型或删除模型。")
                 await asyncio.to_thread(settings.save, data, payload["revision"])
+                await asyncio.to_thread(audit.record, category="settings", action="save_settings", target=".workbench/settings.json",
+                                        outcome="executed", summary=f"port={data['port']}, models={len(data['models'])}")
                 profiles.clear()
                 profiles.update(updated)
             result = settings.public(base_profiles, data)
@@ -1118,233 +1099,18 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
                                       "status": record["status"], "requests": record["pending"]})
         return web.json_response(None)
 
-    def memory_owner(request):
-        mode, sid = read_mode(request), request.match_info["sid"]
-        store = stores[mode]
-        if not store.get_title(sid):
-            raise web.HTTPNotFound(text="会话不存在")
-        return mode, sid, store
-
-    def memory_page(request):
-        try:
-            offset = int(request.query.get("offset", "0"))
-            limit = int(request.query.get("limit", "50"))
-            if offset < 0 or not 1 <= limit <= 100:
-                raise ValueError()
-            return {"offset": offset, "limit": limit}
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text="无效的原文分页参数") from exc
-
-    @routes.get("/api/sessions/{sid}/memory")
-    async def memory_state(request):
-        _, sid, store = memory_owner(request)
-        return web.json_response(await asyncio.to_thread(store.memory_state, sid))
-
-    @routes.get("/api/sessions/{sid}/memory/search")
-    async def memory_search(request):
-        _, sid, store = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(MemorySearch(store).search, sid, request.query.get("q", ""),
-                                                            historical=request.query.get("history") == "1"))
-        except (ValueError, TypeError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/memory/source")
-    async def memory_source(request):
-        _, sid, store = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(resolve_source, store, sid, request.query.get("ref", "")))
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    def ensure_memory_idle(mode, sid):
-        record = tasks.get(mode, sid)
-        if record and record["status"] in {"running", "waiting"}:
-            raise KnowledgeChanged("请先完成或放弃待处理任务，再更改科研知识或重建索引。")
-
-    @routes.post("/api/sessions/{sid}/memory/reindex")
-    async def memory_reindex(request):
-        mode, sid, store = memory_owner(request)
-        try:
-            if running.locked():
-                raise KnowledgeChanged("工作台正在处理任务，请稍后重建索引。")
-            def rebuild():
-                with tasks.execution_lock():
-                    ensure_memory_idle(mode, sid)
-                    return MemorySearch(store).rebuild(sid)
-            async with running:
-                return web.json_response(await asyncio.to_thread(rebuild))
-        except KnowledgeChanged as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/knowledge")
-    async def list_knowledge(request):
-        mode, sid, _ = memory_owner(request)
-        return web.json_response(await asyncio.to_thread(knowledge.list, mode, sid))
-
-    @routes.get("/api/sessions/{sid}/subagents")
-    async def list_subagents(request):
-        mode, sid, _ = memory_owner(request)
-        return web.json_response(await asyncio.to_thread(subagents.list, mode, sid))
-
-    @routes.get("/api/sessions/{sid}/web-advisors")
-    async def web_advisor_jobs(request):
-        mode, sid, _ = memory_owner(request)
-        return web.json_response(await asyncio.to_thread(web_advisors.list, mode, sid))
-
-    @routes.get("/api/sessions/{sid}/web-advisors/{jid}")
-    async def web_advisor_report(request):
-        mode, sid, _ = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(web_advisors.get, mode, sid, request.match_info["jid"]))
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-
-    @routes.post("/api/sessions/{sid}/web-advisors/{jid}/{action:preview|focus}")
-    async def web_advisor_view(request):
-        mode, sid, _ = memory_owner(request)
-        try:
-            data = await request.json()
-        except (ValueError, UnicodeError):
-            raise web.HTTPBadRequest(text="官网查看操作需要有效 JSON 确认") from None
-        if not isinstance(data, dict) or set(data) != {"confirmed"} or data["confirmed"] is not True:
-            raise web.HTTPBadRequest(text="需要明确确认查看此任务的官网画面或切换标签页")
-        try:
-            job = await asyncio.to_thread(web_advisors.get, mode, sid, request.match_info["jid"])
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        if browser_controls.locked():
-            raise web.HTTPTooManyRequests(text="浏览器画面正在读取，请稍后再试")
-        async with browser_controls:
-            try:
-                return web.json_response(await view_job(job, focus=request.match_info["action"] == "focus"))
-            except Exception as exc:
-                from web_browser import UserActionRequired
-                if isinstance(exc, UserActionRequired):
-                    raise web.HTTPConflict(text=str(exc)) from None
-                raise web.HTTPServiceUnavailable(text="无法读取该任务的官网标签页；请检查浏览器、CDP 地址或标签页是否仍打开。没有重新发送任务。") from None
-
-    @routes.post("/api/sessions/{sid}/web-advisors/{jid}/resolve")
-    async def resolve_web_advisor(request):
-        mode, sid, _ = memory_owner(request)
-        try:
-            data = await request.json()
-            if (not isinstance(data, dict) or set(data) != {"verified"}
-                    or type(data.get("verified")) is not bool or data["verified"] is not True):
-                raise ValueError("请明确确认已经核实网页；解除队列不会重发")
-            if running.locked():
-                raise ValueError("请先结束或放弃当前工作台任务，再核实并解除网页队列")
-            result = await asyncio.to_thread(web_advisors.resolve, mode, sid, request.match_info["jid"])
-            return web.json_response(result)
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except (ValueError, TypeError) as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/subagents/{jid}")
-    async def subagent_report(request):
-        mode, sid, _ = memory_owner(request)
-        try:
-            result = await asyncio.to_thread(subagents.get, mode, sid, request.match_info["jid"])
-            return web.json_response(result)
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-
-    @routes.post("/api/sessions/{sid}/knowledge")
-    async def save_knowledge(request):
-        mode, sid, _ = memory_owner(request)
-        try:
-            data = await request.json()
-            if not isinstance(data, dict):
-                raise ValueError("知识条目请求无效")
-            if running.locked():
-                raise KnowledgeChanged("工作台正在处理任务，请稍后更改科研知识。")
-            def save():
-                with tasks.execution_lock():
-                    # Project-shared evidence may affect other modes too; freeze it during any pending task.
-                    if any(tasks.active(item) for item in MODES):
-                        raise KnowledgeChanged("有待处理任务，请先完成或放弃任务，再更改科研知识。")
-                    if data.get("action") == "toggle":
-                        knowledge.toggle(data.get("entry_id"), data.get("revision"), data.get("enabled"))
-                    elif data.get("action") == "save":
-                        knowledge.save({**data, "source_mode": data.get("source_mode", mode), "source_session": data.get("source_session", sid)})
-                    else:
-                        raise ValueError("未知的知识操作")
-            async with running:
-                await asyncio.to_thread(save)
-                return web.json_response(await asyncio.to_thread(knowledge.list, mode, sid))
-        except KnowledgeChanged as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except (ValueError, TypeError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/memory/originals")
-    async def memory_originals(request):
-        _, sid, store = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(store.original_page, sid, **memory_page(request)))
-        except ValueError as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/memory/versions/{vid}")
-    async def memory_version(request):
-        _, sid, store = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(store.memory_version, sid, request.match_info["vid"], **memory_page(request)))
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except ValueError as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-
-    @routes.get("/api/sessions/{sid}/memory/blocks/{bid}")
-    async def memory_block(request):
-        _, sid, store = memory_owner(request)
-        try:
-            return web.json_response(await asyncio.to_thread(store.memory_block, sid, request.match_info["bid"]))
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except ValueError as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-
-    @routes.post("/api/sessions/{sid}/memory")
-    async def change_memory(request):
-        mode, sid, store = memory_owner(request)
-        try:
-            data = await request.json()
-            if not isinstance(data, dict) or not isinstance(data.get("token"), dict):
-                raise ValueError("缺少摘要版本校验信息")
-            vid = data.get("version_id")
-            if vid is not None and not isinstance(vid, str):
-                raise ValueError("无效的摘要版本")
-            if running.locked():
-                raise ChatHistoryChanged("工作台正在处理任务，请等待本轮结束后再更改摘要。")
-            def change():
-                with tasks.execution_lock():
-                    record = tasks.get(mode, sid)
-                    if record and record["status"] in {"running", "waiting"}:
-                        raise ChatHistoryChanged("请先完成或放弃待处理任务，再更改摘要。")
-                    if data.get("action") == "edit" and vid:
-                        store.revise_memory(sid, vid, data.get("summary"), data["token"])
-                    elif data.get("action") == "restore":
-                        store.restore_memory(sid, vid, data["token"])
-                    else:
-                        raise ValueError("未知的摘要操作")
-            async with running:
-                await asyncio.to_thread(change)
-                return web.json_response(await asyncio.to_thread(store.memory_state, sid))
-        except LookupError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except ChatHistoryChanged as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-        except (ValueError, TypeError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
+    register_memory_routes(
+        routes,
+        running=running,
+        browser_controls=browser_controls,
+        tasks=tasks,
+        knowledge=knowledge,
+        subagents=subagents,
+        web_advisors=web_advisors,
+        stores=stores,
+        read_mode=read_mode,
+        modes=MODES,
+    )
     @routes.post("/api/sessions/{sid}/discard")
     async def discard(request):
         mode, sid = read_mode(request), request.match_info["sid"]
@@ -1438,277 +1204,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             message = str(exc) if isinstance(exc, ValueError) else "无法在当前项目暂存附件"
             raise web.HTTPBadRequest(text=message) from exc
 
-    @routes.get("/api/ssh/state")
-    async def ssh_state(request):
-        state = await asyncio.to_thread(ssh_store.list_state)
-        state["tabs"] = ssh_manager.list_tabs()
-        return web.json_response(state)
-
-    @routes.post("/api/ssh/profiles")
-    async def ssh_upsert_profile(request):
-        try:
-            payload = await request.json()
-            profile = await asyncio.to_thread(ssh_store.upsert_profile, payload)
-            state = await asyncio.to_thread(ssh_store.list_state)
-            state["tabs"] = ssh_manager.list_tabs()
-            return web.json_response({"profile": profile, "state": state})
-        except (ValueError, RuntimeError, OSError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/profiles/import-config")
-    async def ssh_import_config(request):
-        try:
-            result = await asyncio.to_thread(ssh_store.import_openssh_config)
-            result["state"]["tabs"] = ssh_manager.list_tabs()
-            return web.json_response(result)
-        except (ValueError, OSError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/profiles/{pid}/delete")
-    async def ssh_delete_profile(request):
-        pid = request.match_info["pid"]
-        removed = await asyncio.to_thread(ssh_store.delete_profile, pid)
-        if not removed:
-            raise web.HTTPNotFound(text="SSH 档案不存在")
-        state = await asyncio.to_thread(ssh_store.list_state)
-        state["tabs"] = ssh_manager.list_tabs()
-        return web.json_response({"ok": True, "state": state})
-
-    @routes.post("/api/ssh/snippets")
-    async def ssh_upsert_snippet(request):
-        try:
-            payload = await request.json()
-            snippet = await asyncio.to_thread(ssh_store.upsert_snippet, payload)
-            state = await asyncio.to_thread(ssh_store.list_state)
-            state["tabs"] = ssh_manager.list_tabs()
-            return web.json_response({"snippet": snippet, "state": state})
-        except (ValueError, OSError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/snippets/{sid}/delete")
-    async def ssh_delete_snippet(request):
-        sid = request.match_info["sid"]
-        removed = await asyncio.to_thread(ssh_store.delete_snippet, sid)
-        if not removed:
-            raise web.HTTPNotFound(text="命令片段不存在")
-        state = await asyncio.to_thread(ssh_store.list_state)
-        state["tabs"] = ssh_manager.list_tabs()
-        return web.json_response({"ok": True, "state": state})
-
-    @routes.post("/api/ssh/tabs/open")
-    async def ssh_open_tab(request):
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            tab = await ssh_manager.open_tab(payload)
-            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
-        except (ValueError, TypeError, LookupError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/reconnect")
-    async def ssh_reconnect_tab(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            tab = await ssh_manager.reconnect_tab(
-                tab_id,
-                password=payload.get("password"),
-                passphrase=payload.get("passphrase"),
-                remember=bool(payload.get("remember", False)),
-                cols=payload.get("cols"),
-                rows=payload.get("rows"),
-            )
-            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except (ValueError, TypeError, RuntimeError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/trust-host")
-    async def ssh_trust_host(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            tab = await ssh_manager.trust_host_and_reconnect(tab_id)
-            return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except (ValueError, OSError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/close")
-    async def ssh_close_tab(request):
-        tab_id = request.match_info["tab_id"]
-        await ssh_manager.close_tab(tab_id)
-        return web.json_response({"ok": True, "tabs": ssh_manager.list_tabs()})
-
-    @routes.get("/api/ssh/tabs/{tab_id}/sftp/list")
-    async def ssh_sftp_list(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            result = await ssh_manager.sftp_list(tab_id, request.query.get("path", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.get("/api/ssh/tabs/{tab_id}/sftp/preview")
-    async def ssh_sftp_preview(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            result = await ssh_manager.sftp_preview(tab_id, request.query.get("path", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/write")
-    async def ssh_sftp_write(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_write(tab_id, payload.get("path", ""), payload.get("content", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/mkdir")
-    async def ssh_sftp_mkdir(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_mkdir(tab_id, payload.get("path", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/rename")
-    async def ssh_sftp_rename(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_rename(tab_id, payload.get("old_path", ""), payload.get("new_path", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/delete")
-    async def ssh_sftp_delete(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_delete(tab_id, payload.get("path", ""), is_dir=bool(payload.get("is_dir", False)))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/upload-local")
-    async def ssh_sftp_upload_local(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_upload_local(tab_id, payload.get("local_path", ""), payload.get("remote_dir", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.post("/api/ssh/tabs/{tab_id}/sftp/download-local")
-    async def ssh_sftp_download_local(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            payload = await request.json()
-            if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
-            result = await ssh_manager.sftp_download_local(tab_id, payload.get("remote_path", ""), payload.get("local_path", ""))
-            return web.json_response(result)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-
-    @routes.get("/api/ssh/ws/{tab_id}")
-    async def ssh_ws(request):
-        tab_id = request.match_info["tab_id"]
-        try:
-            tab = ssh_manager.get_tab(tab_id)
-        except KeyError as exc:
-            raise web.HTTPNotFound(text=str(exc)) from exc
-        socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2 * 1024 * 1024)
-        await socket.prepare(request)
-        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
-        tab.subscribers.add(queue)
-        snapshot = base64.b64encode(tab.snapshot_bytes()).decode("ascii")
-        await socket.send_json({"kind": "snapshot", "tab": tab.to_public(), "data_b64": snapshot})
-
-        async def writer():
-            try:
-                while not socket.closed:
-                    event = await queue.get()
-                    await socket.send_json(event)
-                    if event.get("kind") == "closed":
-                        break
-            except (asyncio.CancelledError, ConnectionError):
-                pass
-
-        writer_task = asyncio.create_task(writer())
-        try:
-            async for msg in socket:
-                if msg.type != WSMsgType.TEXT:
-                    continue
-                try:
-                    data = json.loads(msg.data)
-                except ValueError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                kind = data.get("kind")
-                if kind == "input":
-                    text = data.get("data", "")
-                    if isinstance(text, str) and text:
-                        with suppress(ValueError):
-                            await ssh_manager.send_input(tab_id, text)
-                elif kind == "resize":
-                    cols = data.get("cols")
-                    rows = data.get("rows")
-                    if isinstance(cols, int) and isinstance(rows, int):
-                        with suppress(KeyError):
-                            await ssh_manager.resize(tab_id, cols, rows)
-                elif kind == "ping":
-                    await socket.send_json({"kind": "pong"})
-        except ConnectionError:
-            pass
-        finally:
-            tab.subscribers.discard(queue)
-            writer_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await writer_task
-            await socket.close()
-        return socket
-
+    register_ssh_routes(routes, ssh_store, ssh_manager, audit=audit)
     @routes.get("/api/run")
     async def run(request):
         socket = web.WebSocketResponse(heartbeat=20, max_msg_size=2 * 1024 * 1024)
@@ -1796,7 +1292,7 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
                         profile["reasoning_effort"] = "none"
                 if sid is None:
                     sid = await asyncio.to_thread(store.create_session, question)
-                await _stream_turn(socket, (store, sid, mode, name, profile, question.strip(), attachments, tasks, resuming, knowledge))
+                await _stream_turn(socket, (store, sid, mode, name, profile, question.strip(), attachments, tasks, resuming, knowledge), audit=audit)
         except (ValueError, TypeError, asyncio.TimeoutError, web.HTTPException) as exc:
             if not socket.closed:
                 await socket.send_json({"kind": "error", "text": getattr(exc, "text", None) or str(exc) or "请求超时"})

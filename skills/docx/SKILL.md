@@ -32,5 +32,5 @@ metadata:
 ## 工具边界
 
 包内 `scripts/` 是按需使用的源码，不是自动动作。先查看实际路径、用途及影响范围，再经现有审批运行；不自动执行宏、安装库或上传文档。
-`scripts/office/validate.py` 可辅助结构检查；`scripts/office/soffice.py` 含特定沙箱的处理，不能假定已在本机验证。
+`../_shared/office/validate.py`（统一共享包 `skills/_shared/office/`）可辅助结构检查；`../_shared/office/soffice.py` 含特定沙箱的处理，不能假定已在本机验证。
 Windows 上先确认 LibreOffice/Poppler 是否存在，不自动编译 Linux shim、修改 Office 用户配置或把缺失工具报告成验证通过。

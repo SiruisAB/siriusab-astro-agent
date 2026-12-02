@@ -6,7 +6,6 @@ langgraph-checkpoint-sqlite
 deepagents>=0.7
 python-dotenv
 rich>=13
-textual>=1.0
 aiohttp>=3.10
 markdown-it-py>=3.0
 Pygments>=2.17
@@ -14,9 +13,6 @@ jsonschema>=4.18
 PyYAML>=6.0
 # qwen_runtime.py 直接导入（langchain-core 的传递依赖，但显式声明避免上游变更后断裂）
 pydantic>=2.0
-
-# 可选：serve.py 把对话界面投到浏览器时需要
-textual-serve>=0.7
 
 astropy
 astroquery

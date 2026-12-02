@@ -7,7 +7,7 @@ Original photograph: **LyraCC.jpg**, photographed by **Till Credner** on 16 May 
 - License: **Creative Commons Attribution-ShareAlike 3.0 Unported**
   (https://creativecommons.org/licenses/by-sa/3.0/).
 
-`lyra-original.jpg` is the original photograph. `lyra-*.png` and `lyra.ico` are
+`scripts/assets/lyra-original.jpg` (moved out of `workbench_ui/assets/` runtime static directory) is the original photograph. `lyra-*.png` and `lyra.ico` are
 adaptations: cropped to the constellation, brightened, and overlaid with enhanced
 constellation lines and star highlights for legibility at icon sizes. These image
 adaptations are also licensed under **CC BY-SA 3.0**. No endorsement by the

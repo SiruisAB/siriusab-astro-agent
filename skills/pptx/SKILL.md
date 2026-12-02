@@ -31,5 +31,5 @@ metadata:
 
 ## 工具说明
 
-辅助脚本只在有授权的 Code/Agent 模式按需使用。`scripts/thumbnail.py` 要给独立输出前缀，避免覆盖别的预览；模板校验的 `scripts/office/validate.py` 可带 `--original`。
+辅助脚本只在有授权的 Code/Agent 模式按需使用。`scripts/thumbnail.py` 要给独立输出前缀，避免覆盖别的预览；模板校验的 `../_shared/office/validate.py` 可带 `--original`。
 这些工具不能证明 PowerPoint 一定不修复文件；Windows 的 LibreOffice/Poppler、Node 库与字体均须实际检查，不自动安装或执行 Linux 环境修复。

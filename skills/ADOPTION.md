@@ -68,7 +68,7 @@
 
 本地仓库提交：`e4bb5d960d87126ff3b3a8af1a104b7db67560ba`；导入前 Git 工作树无修改。
 提交 ID 标识本地版本，不额外证明远程来源真实性。
-五个导入包各自保留原 `LICENSE.txt` 和仓库 `THIRD_PARTY_NOTICES.md`；原包 ZIP 的
+五个导入包各自保留原 `LICENSE.txt`，重复的第三方声明已合并到仓库根目录 `THIRD_PARTY_NOTICES.md`；原包 ZIP 的
 SHA256 记录在 `.workbench/skills.db`，审阅启用关联适配后的整个包校验值。
 
 ### 最终采用

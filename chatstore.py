@@ -20,6 +20,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from memory_store import MemoryStoreMixin
+from storage_base import SqliteStoreMixin, connect_sqlite
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -53,7 +54,9 @@ class ChatHistoryChanged(RuntimeError):
     """另一窗口已保存新消息，当前回复基于旧历史。"""
 
 
-class ChatStore(MemoryStoreMixin):
+class ChatStore(SqliteStoreMixin, MemoryStoreMixin):
+    db_row_factory = None
+
     def __init__(self, db_path: str | Path):
         self._path = str(db_path)
         with closing(self._conn()) as db:
@@ -75,10 +78,7 @@ class ChatStore(MemoryStoreMixin):
             self._memory_init(db)
 
     def _conn(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self._path, timeout=10, check_same_thread=False)
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=NORMAL")
-        return db
+        return connect_sqlite(self._path, row_factory=None)
 
     # ---------- 会话元数据 ----------
 

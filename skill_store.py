@@ -175,7 +175,12 @@ def package_snapshot(folder, boundary):
             "project_path": f"skills/{folder.name}", "bytes": total}
 
 
-class SkillStore:
+from storage_base import SqliteStoreMixin, connect_sqlite
+
+
+class SkillStore(SqliteStoreMixin):
+    db_row_factory = None
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.directory = self.root / "skills"
@@ -184,8 +189,7 @@ class SkillStore:
     def _conn(self):
         no_links(self.path.parent, self.root).mkdir(exist_ok=True)
         no_links(self.path, self.root)
-        db = sqlite3.connect(self.path, timeout=10)
-        db.execute("PRAGMA journal_mode=WAL")
+        db = connect_sqlite(self.path, row_factory=None)
         db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, revision TEXT NOT NULL)")
         db.execute("INSERT OR IGNORE INTO settings VALUES (1, 'initial')")
         db.execute("CREATE TABLE IF NOT EXISTS packages (name TEXT PRIMARY KEY, approved TEXT, source TEXT NOT NULL DEFAULT '{}')")
@@ -221,7 +225,7 @@ class SkillStore:
         if self.directory.is_dir():
             for folder in sorted(self.directory.iterdir()):
                 try:
-                    if not folder.is_dir():
+                    if not folder.is_dir() or folder.name.startswith("_"):
                         continue
                     valid_name(folder.name)
                     if len(result) >= 200:

@@ -1,0 +1,621 @@
+{
+  "$defs": {
+    "AuditEventRecord": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "enum": [
+                "shell",
+                "ssh_terminal",
+                "sftp",
+                "fs",
+                "settings",
+                "skill"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Category"
+        },
+        "action": {
+          "title": "Action",
+          "type": "string"
+        },
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "executed",
+                "approved",
+                "edited",
+                "rejected",
+                "blocked",
+                "error"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Outcome"
+        },
+        "mode": {
+          "default": "",
+          "title": "Mode",
+          "type": "string"
+        },
+        "session_id": {
+          "default": "",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "summary": {
+          "default": "",
+          "title": "Summary",
+          "type": "string"
+        },
+        "rollback_hint": {
+          "default": "",
+          "title": "Rollback Hint",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": true,
+          "title": "Metadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "ts",
+        "category",
+        "action",
+        "target",
+        "outcome"
+      ],
+      "title": "AuditEventRecord",
+      "type": "object"
+    },
+    "EngineStatus": {
+      "properties": {
+        "ready": {
+          "default": false,
+          "title": "Ready",
+          "type": "boolean"
+        },
+        "warming": {
+          "default": false,
+          "title": "Warming",
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        }
+      },
+      "title": "EngineStatus",
+      "type": "object"
+    },
+    "HealthResponse": {
+      "properties": {
+        "service": {
+          "const": "astro-agent-workbench",
+          "default": "astro-agent-workbench",
+          "title": "Service",
+          "type": "string"
+        },
+        "protocol": {
+          "default": 2,
+          "title": "Protocol",
+          "type": "integer"
+        },
+        "primary_frontend": {
+          "const": "rust-native",
+          "default": "rust-native",
+          "title": "Primary Frontend",
+          "type": "string"
+        },
+        "fallback_frontend": {
+          "const": "web-ui",
+          "default": "web-ui",
+          "title": "Fallback Frontend",
+          "type": "string"
+        },
+        "workspace": {
+          "title": "Workspace",
+          "type": "string"
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngineStatus"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          ],
+          "title": "Engine"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Capabilities",
+          "type": "array"
+        },
+        "projects": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Projects",
+          "type": "array"
+        },
+        "revision": {
+          "title": "Revision",
+          "type": "string"
+        },
+        "source_revision": {
+          "title": "Source Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace",
+        "revision",
+        "source_revision"
+      ],
+      "title": "HealthResponse",
+      "type": "object"
+    },
+    "ModelProfilePublic": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "provider": {
+          "title": "Provider",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "api_type": {
+          "anyOf": [
+            {
+              "enum": [
+                "chat_completions",
+                "responses",
+                "anthropic_messages"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "chat_completions",
+          "title": "Api Type"
+        },
+        "no_key": {
+          "default": false,
+          "title": "No Key",
+          "type": "boolean"
+        },
+        "has_api_key": {
+          "default": false,
+          "title": "Has Api Key",
+          "type": "boolean"
+        },
+        "context_window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Window"
+        },
+        "stream_usage": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stream Usage"
+        },
+        "reasoning_efforts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasoning Efforts",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "provider",
+        "model"
+      ],
+      "title": "ModelProfilePublic",
+      "type": "object"
+    },
+    "PendingInteraction": {
+      "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "approval",
+                "clarification"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Kind"
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool"
+        },
+        "action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Action"
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Summary"
+        },
+        "allowed_decisions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Decisions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "PendingInteraction",
+      "type": "object"
+    },
+    "SessionSummary": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "created": {
+          "title": "Created",
+          "type": "string"
+        },
+        "updated": {
+          "title": "Updated",
+          "type": "string"
+        },
+        "archived": {
+          "default": false,
+          "title": "Archived",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "created",
+        "updated"
+      ],
+      "title": "SessionSummary",
+      "type": "object"
+    },
+    "SettingsPublic": {
+      "properties": {
+        "version": {
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        },
+        "revision": {
+          "title": "Revision",
+          "type": "string"
+        },
+        "port": {
+          "title": "Port",
+          "type": "integer"
+        },
+        "models": {
+          "items": {
+            "$ref": "#/$defs/ModelProfilePublic"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "mode_prompts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Mode Prompts",
+          "type": "object"
+        },
+        "default_mode_prompts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Default Mode Prompts",
+          "type": "object"
+        },
+        "web_advisor": {
+          "additionalProperties": true,
+          "title": "Web Advisor",
+          "type": "object"
+        }
+      },
+      "required": [
+        "revision",
+        "port"
+      ],
+      "title": "SettingsPublic",
+      "type": "object"
+    },
+    "SshProfilePublic": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "host": {
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "default": 22,
+          "title": "Port",
+          "type": "integer"
+        },
+        "user": {
+          "title": "User",
+          "type": "string"
+        },
+        "auth_type": {
+          "anyOf": [
+            {
+              "enum": [
+                "agent",
+                "key",
+                "password"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "agent",
+          "title": "Auth Type"
+        },
+        "key_path": {
+          "default": "",
+          "title": "Key Path",
+          "type": "string"
+        },
+        "jump_host_id": {
+          "default": "",
+          "title": "Jump Host Id",
+          "type": "string"
+        },
+        "has_secret": {
+          "default": false,
+          "title": "Has Secret",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "host",
+        "user"
+      ],
+      "title": "SshProfilePublic",
+      "type": "object"
+    },
+    "SshTabSummary": {
+      "properties": {
+        "tab_id": {
+          "title": "Tab Id",
+          "type": "string"
+        },
+        "profile_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Profile Id"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "host": {
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "title": "Port",
+          "type": "integer"
+        },
+        "user": {
+          "title": "User",
+          "type": "string"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "pending_host_key": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Host Key"
+        }
+      },
+      "required": [
+        "tab_id",
+        "title",
+        "host",
+        "port",
+        "user",
+        "status"
+      ],
+      "title": "SshTabSummary",
+      "type": "object"
+    }
+  },
+  "description": "Top-level bundle containing all shared endpoint models.",
+  "properties": {
+    "health": {
+      "$ref": "#/$defs/HealthResponse"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionSummary"
+    },
+    "pending": {
+      "$ref": "#/$defs/PendingInteraction"
+    },
+    "settings": {
+      "$ref": "#/$defs/SettingsPublic"
+    },
+    "ssh_profile": {
+      "$ref": "#/$defs/SshProfilePublic"
+    },
+    "ssh_tab": {
+      "$ref": "#/$defs/SshTabSummary"
+    },
+    "audit_event": {
+      "$ref": "#/$defs/AuditEventRecord"
+    }
+  },
+  "required": [
+    "health",
+    "session",
+    "pending",
+    "settings",
+    "ssh_profile",
+    "ssh_tab",
+    "audit_event"
+  ],
+  "title": "Astro Agent Workbench API Contract",
+  "type": "object",
+  "$id": "https://astro-agent.local/contracts/api_schema.json"
+}

@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from model_endpoints import resolve_endpoint
 from mode_prompts import MODE_PROMPTS
+from storage_base import atomic_write_json
 
 
 ROOT = Path(__file__).resolve().parent
@@ -292,19 +293,7 @@ class WorkbenchSettings:
     def save(self, data, expected_revision):
         if self.load()["revision"] != expected_revision:
             raise SettingsChanged("设置已更新，请重新打开设置后再保存。")
-        self.path.parent.mkdir(exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix="settings-", suffix=".tmp", dir=self.path.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as destination:
-                json.dump(data, destination, ensure_ascii=False, indent=2)
-                destination.write("\n")
-                destination.flush()
-                os.fsync(destination.fileno())
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, self.path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        atomic_write_json(self.path, data, mode=0o600)
 
     def port(self):
         return self.load()["port"]

@@ -7,12 +7,15 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
+from storage_base import SqliteStoreMixin, connect_sqlite
 
 def _now():
     return datetime.now().isoformat(timespec="seconds")
 
 
-class TaskStore:
+class TaskStore(SqliteStoreMixin):
+    db_row_factory = None
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.path = self.root / ".workbench" / "tasks.db"
@@ -27,9 +30,7 @@ class TaskStore:
                 PRIMARY KEY(mode, session_id))""")
 
     def _conn(self):
-        db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        return connect_sqlite(self.path, row_factory=None)
 
     def get(self, mode, sid):
         with closing(self._conn()) as db:

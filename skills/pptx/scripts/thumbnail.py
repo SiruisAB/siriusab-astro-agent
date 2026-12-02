@@ -16,6 +16,7 @@ Examples:
 """
 
 import argparse
+import os
 import posixpath
 import subprocess
 import sys
@@ -25,6 +26,11 @@ from pathlib import Path
 
 import defusedxml.minidom
 from defusedxml import ElementTree
+
+_SHARED = Path(os.environ.get("ASTRO_SHARED_SKILLS_DIR") or (Path(__file__).resolve().parents[2] / "_shared"))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
 from office.helpers import SLIDE_REL_TYPE, opc_target
 from office.soffice import run_soffice
 from PIL import Image, ImageDraw, ImageFont

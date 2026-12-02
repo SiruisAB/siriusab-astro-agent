@@ -27,6 +27,7 @@ A duplicated slide still holds the source's content: edit ppt/slides/slideN.xml
 
 import argparse
 import posixpath
+import os
 import re
 import shutil
 import sys
@@ -38,6 +39,10 @@ from xml.parsers.expat import ExpatError
 
 import defusedxml.minidom
 from defusedxml.common import DefusedXmlException
+
+_SHARED = Path(os.environ.get("ASTRO_SHARED_SKILLS_DIR") or (Path(__file__).resolve().parents[2] / "_shared"))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
 
 from office.helpers import opc_target, rezip, safe_extract
 

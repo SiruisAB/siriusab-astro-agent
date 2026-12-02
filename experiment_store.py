@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from skill_store import no_links, safe_relative
+from storage_base import SqliteStoreMixin, connect_sqlite
 from web_advisor import check_text, secret_values
 from workbench_settings import WorkbenchSettings
 
@@ -155,7 +156,7 @@ def git_snapshot(root, selected):
         return {"available": False, "reason": "Git 信息采集失败；不声称已保存完整仓库状态"}
 
 
-class ExperimentStore:
+class ExperimentStore(SqliteStoreMixin):
     def __init__(self, root):
         self.root = Path(root).resolve(strict=True)
         self.path = no_links(self.root / ".workbench" / "experiments.db", self.root)
@@ -175,10 +176,7 @@ class ExperimentStore:
 
     def _conn(self):
         no_links(self.path, self.root)
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        return connect_sqlite(self.path, row_factory=sqlite3.Row)
 
     def _secrets(self):
         keys = secret_values()

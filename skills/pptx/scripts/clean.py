@@ -15,12 +15,17 @@ This script removes:
 - Content-Type overrides for deleted files
 """
 
+import os
 import posixpath
 import re
 import sys
 from pathlib import Path
 
 import defusedxml.minidom
+
+_SHARED = Path(os.environ.get("ASTRO_SHARED_SKILLS_DIR") or (Path(__file__).resolve().parents[2] / "_shared"))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
 
 from office.helpers import SLIDE_REL_TYPE, opc_target, rels_source_part
 

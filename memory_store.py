@@ -320,7 +320,8 @@ class MemoryStoreMixin:
         path = Path(path)
         if not path.is_file():
             return
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        from storage_base import connect_sqlite
+        with closing(connect_sqlite(path, row_factory=None, read_only=True)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='context_blocks'").fetchone():
                 return
             rows = db.execute("SELECT block_id,thread_id,summary,original_json,checksum FROM context_blocks "

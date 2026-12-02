@@ -7,13 +7,14 @@ from contextlib import closing
 from datetime import datetime, timezone
 
 from memory_retrieval import matches_keyword, resolve_source
+from storage_base import SqliteStoreMixin, connect_sqlite
 
 
 class KnowledgeChanged(RuntimeError):
     pass
 
 
-class KnowledgeStore:
+class KnowledgeStore(SqliteStoreMixin):
     def __init__(self, root, stores):
         self.path = root / ".workbench" / "knowledge.db"
         self.path.parent.mkdir(exist_ok=True)
@@ -33,10 +34,7 @@ class KnowledgeStore:
             """)
 
     def _conn(self):
-        db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
-        db.execute("PRAGMA journal_mode=WAL")
-        db.row_factory = sqlite3.Row
-        return db
+        return connect_sqlite(self.path, row_factory=sqlite3.Row)
 
     def _source(self, entry):
         mode = entry["source_mode"]

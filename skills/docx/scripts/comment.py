@@ -23,6 +23,7 @@ After running, add markers to word/document.xml so the comment is visible:
 """
 
 import argparse
+import os
 import random
 import shutil
 import sys
@@ -34,6 +35,10 @@ from pathlib import Path
 import defusedxml.minidom
 from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape as xml_escape
+
+_SHARED = Path(os.environ.get("ASTRO_SHARED_SKILLS_DIR") or (Path(__file__).resolve().parents[2] / "_shared"))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
 
 from office.helpers import opc_target, rezip as _rezip, safe_extract as _safe_extract
 

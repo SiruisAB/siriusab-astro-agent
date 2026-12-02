@@ -17,6 +17,7 @@ import platform
 import posixpath
 import re
 import shutil
+import os
 import signal
 import subprocess
 import sys
@@ -25,6 +26,10 @@ import time
 import zipfile
 from pathlib import Path
 from xml.parsers import expat
+
+_SHARED = Path(os.environ.get("ASTRO_SHARED_SKILLS_DIR") or (Path(__file__).resolve().parents[2] / "_shared"))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
 
 from office.soffice import get_soffice_env, run_soffice
 

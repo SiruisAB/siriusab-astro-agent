@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "workbench_ui" / "assets"
+SOURCE_IMAGE = Path(__file__).resolve().parent / "assets" / "lyra-original.jpg"
 CROP = (362, 22, 477, 137)
 STARS = [(407, 52), (409, 71), (405, 90), (437, 117), (440, 101)]
 
@@ -13,7 +14,7 @@ STARS = [(407, 52), (409, 71), (405, 90), (437, 117), (440, 101)]
 def build():
     size = 1024
     scale = size / (CROP[2] - CROP[0])
-    with Image.open(ASSETS / "lyra-original.jpg") as source:
+    with Image.open(SOURCE_IMAGE) as source:
         image = source.convert("RGB").crop(CROP).resize((size, size), Image.Resampling.LANCZOS)
     image = ImageEnhance.Brightness(image).enhance(1.75).convert("RGBA")
     points = [((x - CROP[0]) * scale, (y - CROP[1]) * scale) for x, y in STARS]

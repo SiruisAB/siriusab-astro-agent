@@ -362,8 +362,8 @@ For triaging `npm audit` findings and supply-chain risk (typosquatting, compromi
 ```
 ## See Also
 
-- For detailed security review guidance, see `references/shared/security-checklist.md`
-- For performance review checks, see `references/shared/performance-checklist.md`
+- For detailed security review guidance, see `../_shared/references/security-checklist.md` (`skills/_shared/references/security-checklist.md`)
+- For performance review checks, see `../_shared/references/performance-checklist.md` (`skills/_shared/references/performance-checklist.md`)
 
 ## Common Rationalizations
 

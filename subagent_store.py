@@ -7,12 +7,13 @@ import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from storage_base import SqliteStoreMixin, connect_sqlite
 
 
 MAX_JOBS = 3
 
 
-class SubagentStore:
+class SubagentStore(SqliteStoreMixin):
     def __init__(self, root):
         self.path = Path(root) / ".workbench" / "subagents.db"
         self.path.parent.mkdir(exist_ok=True)
@@ -24,10 +25,7 @@ class SubagentStore:
                 UNIQUE(mode,session_id,run_id,call_key))""")
 
     def _conn(self):
-        db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        return connect_sqlite(self.path, row_factory=sqlite3.Row)
 
     def reserve(self, mode, sid, run_id, call_key, kind, request):
         raw = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
