@@ -1794,3 +1794,60 @@ fn composer_prompt_button_opens_viewer_and_toggles_use_default_prompt() {
         .expect("StartTurn payload");
     assert_eq!(payload["use_default_prompt"], false);
 }
+
+#[test]
+fn settings_page_shows_full_content_without_collapsing_height() {
+    let (mut app, commands, events) = workbench();
+    events
+        .send(EventMessage::State {
+            mode: "agent".into(),
+            value: json!({
+                "profiles": [{"id": "default", "provider": "OpenAI", "model": "gpt-4o"}],
+                "sessions": [],
+                "projects": {},
+                "workspace_path": "/tmp/ws",
+            }),
+        })
+        .unwrap();
+    app.receive_events();
+    app.panels.page = Page::Settings;
+
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let _ = render_test_frame(&mut app, &ctx, [1280.0, 820.0], vec![]);
+    let req_id = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            CommandMessage::Api(req) if req.key == "settings" => Some(req.id),
+            _ => None,
+        })
+        .expect("settings request issued");
+    events
+        .send(EventMessage::Api {
+            id: req_id,
+            key: "settings".into(),
+            result: Ok(json!({
+                "revision": "r1",
+                "port": 8765,
+                "models": [{"id": "default", "label": "Default", "provider": "OpenAI", "model": "gpt-4o", "has_key": true}],
+                "web_advisor": {"enabled": false, "timeout": 180, "auto_close_minutes": 0},
+                "mode_prompts": {"agent": "A", "chat": "C", "research": "R", "code": "K"},
+                "default_mode_prompts": {"agent": "A", "chat": "C", "research": "R", "code": "K"}
+            })),
+        })
+        .unwrap();
+    app.receive_events();
+
+    let out = render_test_frame(&mut app, &ctx, [1280.0, 820.0], vec![]);
+    let top_pos = painted_text_position(&out, "界面与启动偏好").expect("top section visible");
+    let tabs_pos = painted_text_position(&out, "模型档案").expect("tabs visible");
+    let port_pos =
+        painted_text_position(&out, "服务端口（下次后端启动时生效）").expect("port field visible");
+    let model_pos = painted_text_position(&out, "模型 ID").expect("model id visible");
+    assert!(top_pos.y > 40.0 && top_pos.y < 250.0, "unexpected top_pos: {top_pos:?}");
+    assert!(
+        tabs_pos.y > top_pos.y && port_pos.y > tabs_pos.y && model_pos.y > port_pos.y,
+        "tabs={tabs_pos:?}, port={port_pos:?}, model={model_pos:?}"
+    );
+    let tall_out = render_test_frame(&mut app, &ctx, [1280.0, 1800.0], vec![]);
+    assert!(painted_text(&tall_out, "保存工作区设置"));
+}

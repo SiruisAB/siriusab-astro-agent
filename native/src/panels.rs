@@ -484,12 +484,14 @@ impl Panels {
     ) {
         let page = self.page;
         let width = ui.available_width().clamp(1.0, 920.0);
+        let total_height = ui.available_height().max(1.0);
         ui.vertical_centered(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
+                egui::vec2(width, total_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(width);
+                    ui.set_min_height(total_height);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.heading(
@@ -566,8 +568,10 @@ impl Panels {
                         return;
                     }
                     self.ensure_page(tx);
+                    let scroll_height = ui.available_height().max(120.0);
                     egui::ScrollArea::vertical()
                         .id_salt(("feature-page", format!("{page:?}")))
+                        .max_height(scroll_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
