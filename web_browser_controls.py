@@ -16,7 +16,7 @@ import aiohttp
 
 import shell_env
 from skill_store import no_links
-from web_browser import CDP, UserActionRequired, page_url, websocket_url
+from web_browser import CDP, UserActionRequired, _keep_active, page_url, state_script, websocket_url
 from workbench_settings import normalize_cdp_endpoint, web_advisor_config
 
 
@@ -152,6 +152,47 @@ async def view_job(job, *, focus=False):
                         raise ValueError("Invalid screenshot")
                     return {"status": "preview", "image": "data:image/jpeg;base64," + data, "url": url,
                             "readonly": True, "stored": False, "sent_to_model": False}
+                finally:
+                    await cdp.close()
+
+
+async def collect_job(job):
+    """Read-only extraction of a finished reply from a scoped advisor tab (never types or resends)."""
+    if job["status"] not in {"connecting", "sending", "sent", "complete", "uncertain", "resolved"}:
+        raise UserActionRequired("此任务还没有可读取的官网标签页")
+    target = (job.get("report") or {}).get("browser", {}).get("target_id")
+    if not isinstance(target, str) or not target:
+        raise UserActionRequired("尚未建立该任务的官网标签页")
+    config, provider = web_advisor_config(job["payload"]["config"]), job["request"]["provider"]
+    async with asyncio.timeout(10):
+        async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=8)) as http:
+            _, socket = await browser_info(http, config["cdp_endpoint"])
+            async with http.ws_connect(socket, max_msg_size=2 * 1024 * 1024) as ws:
+                cdp = CDP(ws, lambda: False)
+                try:
+                    info = (await cdp.command("Target.getTargetInfo", {"targetId": target}))["targetInfo"]
+                    if info.get("targetId") != target or info.get("type") != "page":
+                        raise UserActionRequired("官网标签页已关闭或发生变化")
+                    page_url(info.get("url", ""), provider)
+                    await cdp.command("Target.activateTarget", {"targetId": target})
+                    session = (await cdp.command("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+                    await _keep_active(cdp, session)
+                    check = "(() => ({url:location.href, sensitive:!!document.querySelector('input[type=password],input[autocomplete=one-time-code],input[autocomplete=current-password],input[autocomplete=new-password]')}))()"
+                    guard = await cdp.evaluate(check, session)
+                    page_url(guard["url"], provider)
+                    if guard["sensitive"]:
+                        raise UserActionRequired("检测到密码或验证码输入区域，已拒绝读取；请在官网浏览器手动处理")
+                    await asyncio.sleep(0.25)
+                    state = await cdp.evaluate(state_script(provider), session)
+                    url = page_url(state["url"], provider)
+                    if state.get("overflow"):
+                        raise UserActionRequired("网页回答超过保存上限，请直接在官网浏览器查看")
+                    if state.get("busy"):
+                        raise UserActionRequired("网页仍在生成回复，请等待生成完成后再点击读取")
+                    answer = (state.get("answer") or "").strip()
+                    if not answer:
+                        raise UserActionRequired("该官网标签页中尚未检测到已生成的回复正文")
+                    return {"answer": answer, "url": url, "completedMarker": bool(state.get("completedMarker"))}
                 finally:
                     await cdp.close()
 

@@ -281,6 +281,44 @@ class WebAdvisorStore:
             db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
         return self.get(mode, sid, jid)
 
+    def collect_reply(self, mode, sid, jid, answer, *, url="", secrets=()):
+        answer = redact_answer(answer or "", secrets).strip()
+        if not answer:
+            raise ValueError("网页中尚未检测到有效回复文本")
+        if len(answer.encode()) > MAX_ANSWER:
+            raise ValueError("网页回答超过保存上限，不能完整保存")
+        with closing(self._conn()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM web_jobs WHERE mode=? AND sid=? AND job_id=?", (mode, sid, jid)).fetchone()
+            if not row:
+                raise LookupError("顾问任务不属于当前会话")
+            job = self.unpack(row)
+            stale = time.time() - job["updated"] > job["payload"]["config"]["timeout"] + 30
+            if job["status"] not in {"uncertain", "resolved"} and not (job["status"] in ACTIVE and stale):
+                raise ValueError("仅支持对超时、结果未知或已核实任务读取网页回复")
+            prior = job["report"] or {}
+            browser = {**prior.get("browser", {})}
+            if url:
+                browser["url"] = url
+            report = {
+                **prior,
+                "job_id": jid,
+                "provider": job["request"]["provider"],
+                "status": "resolved",
+                "advisory_untrusted": True,
+                "user_verified": True,
+                "user_collected": True,
+                "answer": answer,
+                "conversation_url": url or prior.get("conversation_url", ""),
+                "browser": browser,
+                "message": f"已从官网标签页只读提取回复（{len(answer)} 字）并解除队列；未重发，结果仍须人工核验。",
+            }
+            report.pop("partial_unverified", None)
+            db.execute("UPDATE web_jobs SET status='resolved',report_json=?,updated=? WHERE job_id=?",
+                       (json.dumps(report, ensure_ascii=False), time.time(), jid))
+            db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
+        return self.get(mode, sid, jid)
+
 
 class WebAdvisors:
     def __init__(self, root, *, on_event=None, cancelled=None, secrets=(), adapter=None):
@@ -354,7 +392,7 @@ class WebAdvisors:
             state = self.store.get(job["mode"], job["sid"], job["job_id"])["status"]
             status = "uncertain" if state in {"sending", "sent"} else "requires_user" if getattr(exc, "requires_user", False) else "not_sent"
             # Exception strings can contain page text, tokens or response bodies.
-            message = ("文本可能已进入网页或已发送，结果未知；请在专用浏览器核实，禁止自动重发。" if status == "uncertain" else
+            message = ("文本可能已进入网页或已发送，结果未知；若官网已生成回复，可在「网页顾问」面板点击“从官网读取已生成回复”，禁止自动重发。" if status == "uncertain" else
                        "网页需要手动登录/处理验证码，或页面结构不匹配；未发送。" if status == "requires_user" else
                        "未发送：请检查专用浏览器、CDP 地址、网站连接及超时。")
             report = self.report(job, status, message, error_type=type(exc).__name__)

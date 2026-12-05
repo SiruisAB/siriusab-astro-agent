@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from aiohttp import web
 
 from chatstore import ChatHistoryChanged
 from knowledge_store import KnowledgeChanged
 from memory_retrieval import MemorySearch, resolve_source
-from web_browser_controls import view_job
+from web_advisor import secret_values
+from web_browser_controls import collect_job, view_job
 
 
 def register_memory_routes(
@@ -161,6 +163,58 @@ def register_memory_routes(
                 raise ValueError("请先结束或放弃当前工作台任务，再核实并解除网页队列")
             result = await asyncio.to_thread(web_advisors.resolve, mode, sid, request.match_info["jid"])
             return web.json_response(result)
+        except LookupError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+
+    @routes.post("/api/sessions/{sid}/web-advisors/{jid}/collect")
+    async def collect_web_advisor(request):
+        mode, sid, store = memory_owner(request)
+        try:
+            data = await request.json()
+        except (ValueError, UnicodeError):
+            raise web.HTTPBadRequest(text="读取网页回复需要有效 JSON 确认") from None
+        if not isinstance(data, dict) or set(data) != {"confirmed"} or data["confirmed"] is not True:
+            raise web.HTTPBadRequest(text="需要明确确认从当前任务标签页只读读取回复")
+        if running.locked():
+            raise web.HTTPConflict(text="请先结束或放弃当前工作台任务，再读取并保存网页回复")
+        try:
+            job = await asyncio.to_thread(web_advisors.get, mode, sid, request.match_info["jid"])
+        except LookupError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        if browser_controls.locked():
+            raise web.HTTPTooManyRequests(text="浏览器画面正在读取，请稍后再试")
+        async with browser_controls:
+            try:
+                extracted = await collect_job(job)
+            except Exception as exc:
+                from web_browser import UserActionRequired
+                if isinstance(exc, UserActionRequired):
+                    raise web.HTTPConflict(text=str(exc)) from None
+                raise web.HTTPServiceUnavailable(
+                    text="无法从该官网标签页读取回复；请检查浏览器、CDP 地址或标签页是否仍打开。没有重新发送任务。"
+                ) from None
+        try:
+            updated = await asyncio.to_thread(
+                web_advisors.collect_reply,
+                mode,
+                sid,
+                request.match_info["jid"],
+                extracted["answer"],
+                url=extracted.get("url", ""),
+                secrets=secret_values(),
+            )
+            from langchain_core.messages import AIMessage
+            await asyncio.to_thread(
+                store.archive_messages,
+                sid,
+                [AIMessage(content=json.dumps(updated["report"], ensure_ascii=False), additional_kwargs={"retrieval_context": True, "web_advisor_context": True})],
+                run_id=updated["job_id"],
+                thread_id=f"web-{updated['job_id']}",
+                kind="web_advisor_collected",
+            )
+            return web.json_response({"status": "collected", "message": updated["report"]["message"], "job": updated})
         except LookupError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
         except (ValueError, TypeError) as exc:

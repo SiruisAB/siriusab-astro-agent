@@ -16,24 +16,87 @@ START_URLS = WEB_ADVISOR_URLS
 HOSTS = {provider: urlsplit(url).hostname for provider, url in START_URLS.items()}
 NEW_CHAT_PATHS = {"chatgpt": {"", "/"}, "claude": {"", "/", "/new"}, "gemini": {"/app", "/app/"}}
 SELECTORS = {
-    "chatgpt": {"input": ['#prompt-textarea', 'textarea[data-id="root"]'],
-                "answer": ['[data-message-author-role="assistant"]'],
-                "send": ['button[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="发送提示"]'],
-                "stop": ['button[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="停止生成"]']},
-    "claude": {"input": ['.ProseMirror[contenteditable="true"]', '[contenteditable="true"][role="textbox"]'],
-               "answer": ['[data-testid="assistant-message"]', '.font-claude-response'],
-               "send": ['button[aria-label="Send message"]', 'button[aria-label="Send Message"]', 'button[aria-label="发送消息"]', 'button[data-testid="send-button"]'],
-               "stop": ['button[aria-label="Stop Response"]', 'button[aria-label="Stop response"]', 'button[aria-label="停止回复"]']},
-    "gemini": {"input": ['rich-textarea .ql-editor[contenteditable="true"]', '.input-area [contenteditable="true"][role="textbox"]'],
-               "answer": ['model-response message-content', 'model-response .markdown', 'model-response .model-response-text'],
-               "complete": ['copy-button button', 'button[data-test-id="copy-button"]'],
-               "send": ['button.send-button', 'button[aria-label="Send message"]', 'button[aria-label="发送消息"]', 'button[aria-label="发送"]'],
-               "stop": ['button.stop-button', 'button[aria-label="Stop response"]', 'button[aria-label="Stop generating"]', 'button[aria-label="停止回复"]', 'button[aria-label="停止生成"]']},
+    "chatgpt": {
+        "input": ['#prompt-textarea', 'textarea[data-id="root"]'],
+        "user_turn": ['[data-message-author-role="user"]'],
+        "answer": ['[data-message-author-role="assistant"] .markdown', '[data-message-author-role="assistant"]'],
+        "ignore": ['button', '[data-testid="thinking-summary"]', '[data-testid="reasoning-header"]'],
+        "complete": ['button[data-testid="copy-turn-action-button"]', 'button[aria-label="Copy" i]', 'button[aria-label="复制"]'],
+        "send": ['button[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="发送提示"]', 'button[aria-label="Send message"]', 'button[aria-label="发送消息"]'],
+        "stop": ['button[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop streaming"]', 'button[aria-label="停止生成"]', 'button[aria-label="停止回答"]'],
+        "busy": ['.result-streaming', '[data-is-streaming="true"]', '[aria-busy="true"]'],
+    },
+    "claude": {
+        "input": ['.ProseMirror[contenteditable="true"]', '[contenteditable="true"][role="textbox"]'],
+        "user_turn": ['[data-testid="user-message"]'],
+        "answer": ['[data-testid="assistant-message"]', '.font-claude-response', '.font-claude-message'],
+        "ignore": ['button', '[data-testid="thinking-block"]', '[data-testid="thinking-summary"]'],
+        "complete": ['button[data-testid="action-bar-copy"]', 'button[aria-label*="Copy" i]', 'button[aria-label*="复制"]'],
+        "send": ['button[aria-label="Send message"]', 'button[aria-label="Send Message"]', 'button[aria-label="发送消息"]', 'button[data-testid="send-button"]'],
+        "stop": ['button[aria-label="Stop Response"]', 'button[aria-label="Stop response"]', 'button[aria-label="停止回复"]', 'button[aria-label="停止回答"]'],
+        "busy": ['[data-is-streaming="true"]', '[aria-busy="true"]'],
+    },
+    "gemini": {
+        "input": ['rich-textarea .ql-editor[contenteditable="true"]', '.input-area [contenteditable="true"][role="textbox"]', 'rich-textarea textarea'],
+        "user_turn": ['user-query'],
+        "answer": [
+            'model-response message-content',
+            'model-response .markdown',
+            'model-response .model-response-text',
+            'model-response .response-content',
+            'deep-research-immersive-panel message-content',
+            'immersive-editor .ProseMirror',
+        ],
+        "ignore": ['button', 'mat-icon', 'model-thoughts', '.thoughts-container', '.thinking-content', '.thought-panel', '.response-footer', 'message-actions'],
+        "complete": ['copy-button button', 'button[data-test-id="copy-button"]', 'button[aria-label="复制"]', 'button[aria-label*="复制"]', 'button[aria-label*="Copy" i]'],
+        "send": [
+            'button.send-button:not(.stop):not(:has(mat-icon[fonticon="stop"])):not(:has([data-mat-icon-name="stop"]))',
+            'button[aria-label="Send message"]',
+            'button[aria-label="发送消息"]',
+            'button[aria-label="发送"]',
+            'button[aria-label="提交"]',
+        ],
+        "stop": [
+            'button.stop-button',
+            'button.send-button.stop',
+            'button.send-button:has(mat-icon[fonticon="stop"])',
+            'button.send-button:has([data-mat-icon-name="stop"])',
+            'button[data-test-id*="stop"]',
+            'button[aria-label="Stop response"]',
+            'button[aria-label="Stop generating"]',
+            'button[aria-label="停止回复"]',
+            'button[aria-label="停止生成"]',
+            'button[aria-label="停止回答"]',
+            'button[aria-label="停止"]',
+        ],
+        "busy": ['.response-streaming', '[data-is-streaming="true"]', 'model-response [aria-busy="true"]', 'model-response mat-progress-spinner', 'model-response mat-progress-bar', 'chat-window mat-progress-bar', 'model-response .loading'],
+    },
 }
 
 
 class UserActionRequired(RuntimeError):
     requires_user = True
+
+
+class CDPCommandError(RuntimeError):
+    def __init__(self, message: str, *, context_reset: bool = False):
+        super().__init__(message)
+        self.context_reset = context_reset
+
+
+def _normalize_input(text: str) -> str:
+    return (text or "").replace("\r\n", "\n").replace("\u00a0", " ")
+
+
+def _input_matches(actual: str, expected: str) -> bool:
+    norm_actual = _normalize_input(actual)
+    norm_expected = _normalize_input(expected)
+    if norm_actual == norm_expected:
+        return True
+    # Contenteditable editors (Quill/ProseMirror) may add a single trailing newline.
+    if not norm_expected.endswith("\n") and norm_actual.endswith("\n") and norm_actual[:-1] == norm_expected:
+        return True
+    return False
 
 
 def websocket_url(value, endpoint):
@@ -68,7 +131,10 @@ class CDP:
                 future = self.pending.get(data.get("id"))
                 if future and not future.done():
                     if "error" in data:
-                        future.set_exception(RuntimeError("浏览器拒绝了 CDP 命令"))
+                        err = data.get("error") or {}
+                        raw_msg = str(err.get("message") or "").lower()
+                        reset = "context" in raw_msg or "navigat" in raw_msg or err.get("code") == -32000
+                        future.set_exception(CDPCommandError("浏览器拒绝了 CDP 命令", context_reset=reset))
                     else:
                         future.set_result(data.get("result", {}))
         finally:
@@ -109,8 +175,12 @@ def state_script(provider):
     return r"""(() => {
       const s = SELECTORS;
       const visible = e => !!e && !!e.getClientRects().length;
-      const first = choices => choices.map(q => [...document.querySelectorAll(q)].find(visible)).find(Boolean);
-      const input = first(s.input), send = first(s.send), stop = first(s.stop);
+      const shown = e => visible(e) && getComputedStyle(e).visibility !== 'hidden';
+      const first = choices => (choices || []).map(q => [...document.querySelectorAll(q)].find(visible)).find(Boolean);
+      const firstShown = choices => (choices || []).map(q => [...document.querySelectorAll(q)].find(shown)).find(Boolean);
+      const ignoreQs = s.ignore || [];
+      const ignored = e => !e || ignoreQs.some(q => !!e.closest(q));
+      const input = first(s.input), send = first(s.send), stop = firstShown(s.stop);
       let inputText = input ? (input.value ?? input.innerText ?? '') : '';
       if (input?.matches('rich-textarea .ql-editor') && input.childNodes.length &&
           [...input.childNodes].every(p => p.nodeName === 'P' &&
@@ -120,17 +190,42 @@ def state_script(provider):
         inputText = [...input.children].map(p => p.textContent).join('\n');
       }
       let answers = [];
-      for (const q of s.answer) { answers = [...document.querySelectorAll(q)].filter(visible); if (answers.length) break; }
+      for (const q of s.answer) {
+        answers = [...document.querySelectorAll(q)].filter(e => visible(e) && !ignored(e));
+        if (answers.length) break;
+      }
       const last = answers.at(-1);
-      const scope = last?.closest('model-response, [data-testid^="conversation-turn"]') || last?.parentElement;
-      const action = scope && ([...scope.querySelectorAll('button')].some(b => {
-        const label = (b.getAttribute('aria-label') || b.getAttribute('data-testid') || '').toLowerCase();
-        return /copy.*(?:response|message|turn)|copy-turn-action-button|复制.*(?:回复|消息)/.test(label);
-      }) || (s.complete || []).some(q => [...scope.querySelectorAll(q)].some(visible)));
-      const text = last?.innerText || '';
+      const scope = last?.closest('model-response')
+        || last?.closest('[data-testid^="conversation-turn"]')
+        || last?.closest('[data-test-render-count]')
+        || last?.closest('response-container, .conversation-container')
+        || last?.parentElement;
+      const actionScope = scope?.closest('model-response, [data-testid^="conversation-turn"], [data-test-render-count]') || scope;
+      const action = actionScope && ([...actionScope.querySelectorAll('button')].some(b => {
+        if (!shown(b)) return false;
+        const label = (b.getAttribute('aria-label') || b.getAttribute('data-testid') || b.getAttribute('data-test-id') || b.getAttribute('title') || '').toLowerCase();
+        return /copy.*(?:response|message|turn)|copy-turn-action-button|copy-button|action-bar-copy|复制/.test(label);
+      }) || (s.complete || []).some(q => [...actionScope.querySelectorAll(q)].some(shown)));
+      let text = '';
+      if (last) {
+        let parts = [last];
+        if (scope) {
+          for (const q of s.answer) {
+            const inTurn = [...scope.querySelectorAll(q)].filter(e => visible(e) && !ignored(e));
+            if (inTurn.length) {
+              parts = inTurn.filter(el => !inTurn.some(other => other !== el && other.contains(el)));
+              break;
+            }
+          }
+        }
+        text = parts.map(el => (el.innerText || '').trim()).filter(Boolean).join('\n\n');
+        if (!text) text = last.innerText || '';
+      }
+      const busy = !!stop || (s.busy || []).some(q => [...document.querySelectorAll(q)].some(shown));
+      const userCount = (s.user_turn || []).reduce((acc, q) => acc + [...document.querySelectorAll(q)].filter(visible).length, 0);
       return {url: location.href, input: !!input, inputText,
               send: !!send && !send.disabled && send.getAttribute('aria-disabled') !== 'true',
-              busy: !!stop, count: answers.length, answer: text.slice(0, 96000), overflow: text.length > 96000,
+              busy, count: answers.length, userCount, answer: text.slice(0, 96000), overflow: text.length > 96000,
               completedMarker: !!action};
     })()""".replace("SELECTORS", selectors, 1)
 
@@ -142,32 +237,49 @@ def action_script(provider, action):
     return f"""(() => {{if(location.origin!=={origin})return false; const q={selectors}; let e; for(const s of q) {{e=[...document.querySelectorAll(s)].find(x=>x.getClientRects().length); if(e)break;}} if(!e)return false; {operation}}})()"""
 
 
+async def _keep_active(cdp, session):
+    with suppress(Exception):
+        await cdp.command("Emulation.setFocusEmulationEnabled", {"enabled": True}, session)
+    with suppress(Exception):
+        await cdp.command("Page.setWebLifecycleState", {"state": "active"}, session)
+
+
 async def consult(provider, payload, phase, cancelled):
     if provider not in HOSTS:
         raise ValueError("不支持的网页顾问")
-    config, cdp, target, wrote = payload["config"], None, None, False
+    config, cdp, target, session, wrote = payload["config"], None, None, None, False
     endpoint = config["cdp_endpoint"]
-    async with asyncio.timeout(config["timeout"]):
-        async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=None, connect=5)) as http:
-            async with http.get(endpoint + "/json/version", allow_redirects=False, timeout=aiohttp.ClientTimeout(total=5)) as response:
-                if response.status != 200:
-                    raise ConnectionError("CDP 服务不可用")
-                blob = await response.content.read(64 * 1024 + 1)
-                if len(blob) > 64 * 1024:
-                    raise ValueError("CDP 元数据过大")
-                info = json.loads(blob)
-            socket_url = websocket_url(info.get("webSocketDebuggerUrl", ""), endpoint)
-            async with http.ws_connect(socket_url, max_msg_size=512 * 1024) as socket:
-                cdp = CDP(socket, cancelled)
-                try:
-                    result = await cdp.command("Target.createTarget", {"url": START_URLS[provider], "background": True})
+    async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=None, connect=5)) as http:
+        async with http.get(endpoint + "/json/version", allow_redirects=False, timeout=aiohttp.ClientTimeout(total=5)) as response:
+            if response.status != 200:
+                raise ConnectionError("CDP 服务不可用")
+            blob = await response.content.read(64 * 1024 + 1)
+            if len(blob) > 64 * 1024:
+                raise ValueError("CDP 元数据过大")
+            info = json.loads(blob)
+        socket_url = websocket_url(info.get("webSocketDebuggerUrl", ""), endpoint)
+        async with http.ws_connect(socket_url, max_msg_size=512 * 1024) as socket:
+            cdp = CDP(socket, cancelled)
+            last, saw_busy, sent, last_url = "", False, False, START_URLS[provider]
+            try:
+                async with asyncio.timeout(config["timeout"]):
+                    # background=False keeps the new tab active within the dedicated browser window
+                    # so requestAnimationFrame-driven Markdown streaming is never throttled.
+                    result = await cdp.command("Target.createTarget", {"url": START_URLS[provider], "background": False})
                     target = result["targetId"]
                     phase("opened", target_id=target, url=START_URLS[provider])
                     attached = await cdp.command("Target.attachToTarget", {"targetId": target, "flatten": True})
                     session = attached["sessionId"]
+                    await _keep_active(cdp, session)
                     ready_until = asyncio.get_running_loop().time() + 25
                     while True:
-                        state = await cdp.evaluate(state_script(provider), session)
+                        try:
+                            state = await cdp.evaluate(state_script(provider), session)
+                        except CDPCommandError as exc:
+                            if exc.context_reset and asyncio.get_running_loop().time() < ready_until:
+                                await asyncio.sleep(0.3)
+                                continue
+                            raise
                         if state["url"] == "about:blank":
                             if asyncio.get_running_loop().time() >= ready_until:
                                 raise UserActionRequired("网页没有完成导航")
@@ -188,10 +300,14 @@ async def consult(provider, payload, phase, cancelled):
                     wrote = True
                     await cdp.command("Input.insertText", {"text": payload["body"]}, session)
                     send_until = asyncio.get_running_loop().time() + 8
+                    settle_until = asyncio.get_running_loop().time() + 1.5
                     while True:
                         state = await cdp.evaluate(state_script(provider), session)
                         page_url(state["url"], provider)
-                        if state["inputText"].replace("\r\n", "\n") != payload["body"].replace("\r\n", "\n"):
+                        if not _input_matches(state["inputText"], payload["body"]):
+                            if not state["inputText"].strip() and asyncio.get_running_loop().time() < settle_until:
+                                await asyncio.sleep(0.15)
+                                continue
                             raise RuntimeError("网页输入与批准的文本不一致")
                         if state["send"]:
                             break
@@ -200,18 +316,27 @@ async def consult(provider, payload, phase, cancelled):
                         await asyncio.sleep(0.3)
                     if not await cdp.evaluate(action_script(provider, "send"), session):
                         raise RuntimeError("网页未确认发送操作")
-                    last_url = START_URLS[provider]
-                    last, unchanged_since, saw_busy = "", asyncio.get_running_loop().time(), False
-                    sent = False
-                    delivery_until = asyncio.get_running_loop().time() + 15
+                    unchanged_since = asyncio.get_running_loop().time()
+                    delivery_until = asyncio.get_running_loop().time() + 25
+                    context_resets = 0
                     while True:
-                        state = await cdp.evaluate(state_script(provider), session)
+                        try:
+                            state = await cdp.evaluate(state_script(provider), session)
+                            context_resets = 0
+                        except CDPCommandError as exc:
+                            if exc.context_reset and context_resets < 5:
+                                context_resets += 1
+                                await asyncio.sleep(0.3)
+                                continue
+                            raise
                         url = page_url(state["url"], provider)
                         if url != last_url:
                             phase("location", url=url)
                             last_url = url
                         if not sent:
-                            if state["count"] or state["busy"] or urlsplit(url).path not in NEW_CHAT_PATHS[provider]:
+                            if (state["count"] or state["busy"] or state.get("userCount")
+                                    or urlsplit(url).path not in NEW_CHAT_PATHS[provider]
+                                    or (state["input"] and not state["inputText"].strip())):
                                 phase("sent")
                                 sent = True
                             elif asyncio.get_running_loop().time() >= delivery_until:
@@ -223,15 +348,36 @@ async def consult(provider, payload, phase, cancelled):
                             last, unchanged_since = state["answer"], asyncio.get_running_loop().time()
                             if last:
                                 phase("answer", answer=last)
-                        stable = asyncio.get_running_loop().time() - unchanged_since >= 3
-                        if (state["count"] > 0 and last.strip() and stable and not state["busy"]
-                                and (state["completedMarker"] or saw_busy)):
+                        idle_for = asyncio.get_running_loop().time() - unchanged_since
+                        if (state["count"] > 0 and last.strip() and not state["busy"]
+                                and ((idle_for >= 3 and (state["completedMarker"] or saw_busy))
+                                     or (sent and idle_for >= 10 and (not state["input"] or not state["inputText"].strip())))):
                             return {"answer": last, "url": url}
                         await asyncio.sleep(0.5)
-                finally:
-                    # Successful and unknown deliveries retain only our own tab so
-                    # the user can inspect the actual official conversation.
-                    if target and not wrote and not cancelled():
-                        with suppress(Exception):
-                            await cdp.command("Target.closeTarget", {"targetId": target})
-                    await cdp.close()
+            except TimeoutError:
+                # Before turning a slow run into 'uncertain', perform one short final DOM read on the live tab
+                # in case generation completed right around the timeout boundary.
+                if sent and session and not cancelled():
+                    with suppress(Exception):
+                        async with asyncio.timeout(3):
+                            await _keep_active(cdp, session)
+                            state = await cdp.evaluate(state_script(provider), session)
+                            url = page_url(state["url"], provider)
+                            if url != last_url:
+                                phase("location", url=url)
+                            if state["overflow"]:
+                                raise ValueError("网页回答过大")
+                            if state["answer"] and state["answer"] != last:
+                                last = state["answer"]
+                                phase("answer", answer=last)
+                            if (state["count"] > 0 and last.strip() and not state["busy"]
+                                    and (state["completedMarker"] or saw_busy)):
+                                return {"answer": last, "url": url}
+                raise
+            finally:
+                # Successful and unknown deliveries retain only our own tab so
+                # the user can inspect the actual official conversation.
+                if target and not wrote and not cancelled():
+                    with suppress(Exception):
+                        await asyncio.wait_for(cdp.command("Target.closeTarget", {"targetId": target}), timeout=2)
+                await cdp.close()

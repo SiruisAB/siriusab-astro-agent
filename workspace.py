@@ -724,7 +724,7 @@ async def _advisor_autoclose(root):
 
 def _source_revision():
     files = ("workspace.py", "workspace_projects.py", "chatstore.py", "approval_policy.py", "turn_control.py",
-             "main.py", "mode_prompts.py", "tools.py", "workbench_usage.py", "workbench_settings.py", "ssh_store.py", "ssh_manager.py", "storage_base.py", "attachments.py", "audit_log.py", "doctor.py", "contracts/__init__.py", "contracts/schemas.py", "workbench_routes/__init__.py", "workbench_routes/experiment_routes.py", "workbench_routes/memory_routes.py", "workbench_routes/ssh_routes.py")
+             "main.py", "mode_prompts.py", "tools.py", "workbench_usage.py", "workbench_settings.py", "ssh_store.py", "ssh_manager.py", "storage_base.py", "attachments.py", "audit_log.py", "doctor.py", "web_advisor.py", "web_browser.py", "web_browser_controls.py", "contracts/__init__.py", "contracts/schemas.py", "workbench_routes/__init__.py", "workbench_routes/experiment_routes.py", "workbench_routes/memory_routes.py", "workbench_routes/ssh_routes.py")
     digest = hashlib.sha256()
     for name in files:
         digest.update((ROOT / name).read_bytes())

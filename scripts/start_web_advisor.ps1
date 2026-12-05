@@ -1,4 +1,4 @@
-# Opens a dedicated, interactive login browser only when the user runs this script.
+﻿# Opens a dedicated, interactive login browser only when the user runs this script.
 # This is not called by an agent, startup warmup, settings save, or tool import.
 param([string]$PythonExecutable)
 
@@ -104,6 +104,7 @@ try {
         # The advisor profile only needs cookies for login. Extensions and component
         # updaters are pure overhead here (measured: +7 processes, ~1.4 GB total).
         '--disable-extensions', '--disable-component-update', '--disable-background-networking',
+        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
         "--remote-debugging-address=$webHost", "--remote-debugging-port=$($webEndpoint.Port)", "--user-data-dir=`"$webProfile`"") + $webProxyArgs + $webUrls
     # Visible because this user-invoked browser requires interactive login.
     $webProcess = Start-Process -FilePath $webBrowser -ArgumentList $webBrowserArgs -WindowStyle Normal -PassThru

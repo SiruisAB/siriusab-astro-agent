@@ -217,6 +217,12 @@ impl Panels {
                     .as_secs_f64();
                 let stale = active && updated > 0.0 && now - updated > (timeout + 30) as f64;
                 if self.advisor.detail["status"] == "uncertain" || stale {
+                    if self.advisor.detail["report"]["browser"]["target_id"].is_string()
+                        && ui.button("从官网读取已生成回复…").clicked()
+                    {
+                        self.advisor.action = "collect".into();
+                        self.advisor.confirm = false;
+                    }
                     if ui.button("我已核实状态，解除队列…").clicked() {
                         self.advisor.action = "resolve".into();
                         self.advisor.confirm = false;
@@ -234,6 +240,9 @@ impl Panels {
                     "将开启每两秒更新一次的只读官网画面。服务端会拒绝登录、密码或验证码输入区域；画面不保存、不发送给模型。"
                 }
                 "focus" => "将切换到此任务对应的官网标签页；不会重发内容。",
+                "collect" => {
+                    "将从本次任务对应的官网标签页只读读取已生成的回复并解除队列；不会重发问题。读取结果仍须人工核验。"
+                }
                 "resolve" => {
                     "仅当你已在浏览器人工核实发送/完成状态时解除队列。不会重发，也不代表任务成功。"
                 }
@@ -253,6 +262,7 @@ impl Panels {
                                 "login" => "确认打开专用登录窗口",
                                 "preview" => "确认只读截图",
                                 "focus" => "确认切换标签页",
+                                "collect" => "确认读取网页回复并解除队列",
                                 "resolve" => "确认人工核验并解除队列",
                                 _ => "确认",
                             }),
