@@ -44,7 +44,7 @@ async def connection_status(config):
         result.update(connected=True, browser=product[:120] if isinstance(product, str) else "Chromium/CDP",
                       message="CDP 已连接；这不代表网站已登录或所选代理已实际生效。")
     except Exception:
-        result.update(connected=False, message="CDP 未连接。普通模式请点击打开登录浏览器；指纹模式请手动启动配置并核对本机 CDP 地址。")
+        result.update(connected=False, message="CDP 未连接。普通专用模式若此前已登录，审批发送时会自动拉起专用浏览器（无需提前打开或开启实时画面）；也可手动点击「打开专用登录窗口…」。指纹模式请手动启动配置并核对本机 CDP 地址。")
     return result
 
 

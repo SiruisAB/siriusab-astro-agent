@@ -968,4 +968,73 @@ mod tests {
             |command| !matches!(command, CommandMessage::Api(ApiRequest { key, .. }) if key == "advisor_image")
         ));
     }
+
+    #[test]
+    fn advisor_login_button_stays_enabled_while_chat_is_locked() {
+        let (tx, _rx) = mpsc::channel();
+        let mut panels = Panels::default();
+        panels.page = Page::Advisor;
+        panels.data.insert(
+            "advisor_browser".into(),
+            json!({
+                "cdp_endpoint": "http://127.0.0.1:9222",
+                "connected": false,
+                "message": "CDP 未连接"
+            }),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let run_frame = |panels: &mut Panels, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| panels.render_advisor(ui, &tx, true),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let out = run_frame(&mut panels, vec![]);
+        let btn_pos = out
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                egui::Shape::Text(text) if text.galley.text() == "打开专用登录窗口…" => {
+                    let center = text.galley.rect.translate(text.pos.to_vec2()).center();
+                    entry.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .expect("login button should be visible");
+        let after = run_frame(
+            &mut panels,
+            vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let confirmation_shown = after.shapes.iter().any(|entry| {
+            matches!(&entry.shape, egui::Shape::Text(text) if text.galley.text().contains("将打开项目专用的官网登录窗口"))
+        });
+        assert!(
+            confirmation_shown,
+            "opening the dedicated login browser should remain clickable even while chat turn/approval locks the composer"
+        );
+    }
 }

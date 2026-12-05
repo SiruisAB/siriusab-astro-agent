@@ -316,6 +316,139 @@ class WebAdvisorCollectEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rep_c["status"], "not_sent")
         self.assertIn("打开专用登录窗口", rep_c["message"])
 
+    async def test_dedicated_auto_launch_respects_cdp_state_and_browser_type(self):
+        from chatstore import ChatStore
+
+        store = WebAdvisorStore(self.root)
+        sid = ChatStore(self.root / ".workbench" / "agent.db").create_session("auto launch")
+        offline_endpoint = f"http://127.0.0.1:{_free_port()}"
+        base_cfg = {
+            "enabled": True,
+            "cdp_endpoint": offline_endpoint,
+            "dedicated_profile": True,
+            "providers": ["gemini"],
+            "timeout": 180,
+            "browser_type": "dedicated",
+            "proxy_mode": "system",
+            "proxy_url": "",
+            "fingerprint_proxy_confirmed": False,
+        }
+        settings = WorkbenchSettings(self.root)
+        cur = settings.load()
+        cur["web_advisor"] = {**cur["web_advisor"], **base_cfg}
+        settings.save(cur, cur["revision"])
+
+        # 1. Offline dedicated CDP -> auto-launches once, then runs consult
+        launches = []
+        events = []
+
+        async def ok_launcher(_root, cfg):
+            launches.append(cfg["cdp_endpoint"])
+            return {"status": "opened", "connected": True, "message": "ok"}
+
+        async def ok_adapter(_prov, _payload, phase, _cancelled):
+            phase("sending")
+            phase("sent")
+            return {"answer": "引力红移完整回答", "url": "https://gemini.google.com/app/ok1"}
+
+        job_1 = store.prepare(
+            "agent", sid, "r1", "c1",
+            {"provider": "gemini", "task": "q1", "source_files": []},
+            lambda: {"body": "q1", "sources": [], "config": base_cfg, "target": "https://gemini.google.com/app", "body_sha256": "h1"},
+        )
+        store.phase(job_1, "approved")
+        rep_1 = await asyncio.to_thread(
+            WebAdvisors(
+                self.root,
+                on_event=lambda e: events.append(e["phase"]),
+                adapter=ok_adapter,
+                browser_launcher=ok_launcher,
+            ).execute,
+            job_1,
+        )
+        self.assertEqual(rep_1["status"], "complete")
+        self.assertEqual(launches, [offline_endpoint])
+        self.assertIn("launching_browser", events)
+
+        # 2. Failed auto-launch marks not_sent (not uncertain) and releases lock
+        async def fail_launcher(_root, _cfg):
+            return {"status": "not_opened", "connected": False, "message": "指定的本机代理未监听"}
+
+        job_2 = store.prepare(
+            "agent", sid, "r2", "c2",
+            {"provider": "gemini", "task": "q2", "source_files": []},
+            lambda: {"body": "q2", "sources": [], "config": base_cfg, "target": "https://gemini.google.com/app", "body_sha256": "h2"},
+        )
+        store.phase(job_2, "approved")
+        rep_2 = await asyncio.to_thread(
+            WebAdvisors(self.root, adapter=ok_adapter, browser_launcher=fail_launcher).execute,
+            job_2,
+        )
+        self.assertEqual(rep_2["status"], "not_sent")
+        self.assertIn("指定的本机代理未监听", rep_2["message"])
+        locks = await (await self.client.get("/api/web-advisors/locks")).json()
+        self.assertEqual(locks, [])
+
+        # 3. Already-online CDP skips browser_launcher completely
+        fake_cdp = web.Application()
+
+        async def handle_version(req):
+            return web.json_response(
+                {
+                    "Browser": "Chrome/158",
+                    "webSocketDebuggerUrl": f"ws://{req.host}/devtools/browser/test",
+                }
+            )
+
+        fake_cdp.router.add_get("/json/version", handle_version)
+        cdp_server = TestServer(fake_cdp, host="127.0.0.1")
+        await cdp_server.start_server()
+        self.addAsyncCleanup(cdp_server.close)
+        online_cfg = {**base_cfg, "cdp_endpoint": f"http://127.0.0.1:{cdp_server.port}"}
+        cur = settings.load()
+        cur["web_advisor"] = {**cur["web_advisor"], **online_cfg}
+        settings.save(cur, cur["revision"])
+        launches.clear()
+        job_3 = store.prepare(
+            "agent", sid, "r3", "c3",
+            {"provider": "gemini", "task": "q3", "source_files": []},
+            lambda: {"body": "q3", "sources": [], "config": online_cfg, "target": "https://gemini.google.com/app", "body_sha256": "h3"},
+        )
+        store.phase(job_3, "approved")
+        rep_3 = await asyncio.to_thread(
+            WebAdvisors(self.root, adapter=ok_adapter, browser_launcher=ok_launcher).execute,
+            job_3,
+        )
+        self.assertEqual(rep_3["status"], "complete")
+        self.assertEqual(launches, [])
+
+        # 4. Fingerprint mode NEVER auto-launches
+        fp_cfg = {
+            **base_cfg,
+            "browser_type": "fingerprint",
+            "fingerprint_proxy_confirmed": True,
+        }
+        cur = settings.load()
+        cur["web_advisor"] = {**cur["web_advisor"], **fp_cfg}
+        settings.save(cur, cur["revision"])
+        launches.clear()
+        job_4 = store.prepare(
+            "agent", sid, "r4", "c4",
+            {"provider": "gemini", "task": "q4", "source_files": []},
+            lambda: {"body": "q4", "sources": [], "config": fp_cfg, "target": "https://gemini.google.com/app", "body_sha256": "h4"},
+        )
+        store.phase(job_4, "approved")
+
+        async def fp_fail(*_a, **_kw):
+            raise ConnectionError("CDP unavailable")
+
+        rep_4 = await asyncio.to_thread(
+            WebAdvisors(self.root, adapter=fp_fail, browser_launcher=ok_launcher).execute,
+            job_4,
+        )
+        self.assertEqual(rep_4["status"], "not_sent")
+        self.assertEqual(launches, [])
+
 
 class RealChromiumGeminiMockTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_chromium_raf_gemini_mock_ignores_thoughts_and_reads_full_reply(self):

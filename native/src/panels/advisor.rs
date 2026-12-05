@@ -111,7 +111,7 @@ impl Panels {
         &mut self,
         ui: &mut egui::Ui,
         tx: &Sender<CommandMessage>,
-        locked: bool,
+        _locked: bool,
     ) {
         let browser = self.value("advisor_browser");
         if browser.is_null() {
@@ -131,7 +131,7 @@ impl Panels {
                 string(&browser["message"])
             ),
         );
-        ui.label("此处不发送任务请求。任务状态每秒刷新；显式开启后，只读 JPEG 约每两秒刷新。离开本页暂停轮询。登录、标签切换和解除队列都必须单独确认。");
+        ui.label("「实时只读画面」仅为可选监控视图，发送与接收回答无需先打开本页或开启画面；若普通专用浏览器已登录过但被关闭或空闲自动退出，审批发送时会自动重新拉起。此处不发送任务请求。任务状态每秒刷新；显式开启后，只读 JPEG 约每两秒刷新。离开本页暂停轮询。登录、标签切换和解除队列都必须单独确认。");
         ui.horizontal_wrapped(|ui| {
             if ui.button("刷新连接").clicked() {
                 self.get(tx, "advisor_browser", "/api/web-advisors/browser", vec![]);
@@ -142,7 +142,10 @@ impl Panels {
                 self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
             }
             if ui
-                .add_enabled(!locked, egui::Button::new("打开专用登录窗口…"))
+                .add_enabled(
+                    !self.loading("advisor_action") && !self.mutating(),
+                    egui::Button::new("打开专用登录窗口…"),
+                )
                 .clicked()
             {
                 self.advisor.action = "login".into();

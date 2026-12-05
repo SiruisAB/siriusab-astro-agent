@@ -393,12 +393,18 @@ class WebAdvisorStore:
         return self.get_by_id(jid)
 
 
+class BrowserLaunchError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.launch_status = status
+
+
 class WebAdvisors:
-    def __init__(self, root, *, on_event=None, cancelled=None, secrets=(), adapter=None):
+    def __init__(self, root, *, on_event=None, cancelled=None, secrets=(), adapter=None, browser_launcher=None):
         self.root = Path(root).resolve()
         self.store = WebAdvisorStore(self.root)
         self.on_event, self.cancelled = on_event, cancelled or (lambda: False)
-        self.secrets, self.adapter = list(secrets), adapter
+        self.secrets, self.adapter, self.browser_launcher = list(secrets), adapter, browser_launcher
 
     def event(self, job, phase, **extra):
         if self.on_event and not self.cancelled():
@@ -410,6 +416,37 @@ class WebAdvisors:
                 "advisory_untrusted": True, "files_uploaded": False, "no_automatic_retry": True,
                 "web_model": "网页端手动选择；本工具未验证实际模型 ID", "sources": job["payload"]["sources"],
                 "body_sha256": job["payload"]["body_sha256"], "message": message, **extra}
+
+    async def _ensure_dedicated_browser(self, job, config):
+        """Launch the project's dedicated profile browser when offline after explicit task approval."""
+        if config.get("browser_type") != "dedicated" or not config.get("dedicated_profile"):
+            return
+        if self.adapter is not None and self.browser_launcher is None:
+            return
+        import aiohttp
+        from web_browser_controls import browser_info, open_login_browser
+
+        try:
+            async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=1.5)) as http:
+                await browser_info(http, config["cdp_endpoint"])
+            return
+        except Exception:
+            pass
+        if self.cancelled():
+            raise RuntimeError("用户已停止任务")
+        self.event(job, "launching_browser")
+        launcher = self.browser_launcher or open_login_browser
+        try:
+            launch = await launcher(self.root, config)
+        except FileNotFoundError:
+            raise BrowserLaunchError(
+                "not_sent",
+                "未发送：本机专用浏览器启动脚本不可用；请点击工作台左侧「网页顾问 → 打开专用登录窗口…」或检查项目目录。",
+            ) from None
+        if not isinstance(launch, dict) or not launch.get("connected"):
+            status = launch.get("status") if isinstance(launch, dict) else "not_sent"
+            detail = (launch.get("message") if isinstance(launch, dict) else "") or "无法自动打开本机专用浏览器"
+            raise BrowserLaunchError(status or "not_sent", detail)
 
     def execute(self, job):
         current = self.store.get(job["mode"], job["sid"], job["job_id"])
@@ -480,7 +517,14 @@ class WebAdvisors:
                 adapter = consult
             else:
                 adapter = self.adapter
-            result = asyncio.run(adapter(job["request"]["provider"], job["payload"], phase, self.cancelled))
+
+            async def _run():
+                await self._ensure_dedicated_browser(job, config)
+                if self.cancelled():
+                    raise RuntimeError("用户已停止任务")
+                return await adapter(job["request"]["provider"], job["payload"], phase, self.cancelled)
+
+            result = asyncio.run(_run())
             answer = redact_answer(result["answer"], self.secrets)
             if len(answer.encode()) > MAX_ANSWER:
                 raise ValueError("网页回答超过保存上限，不能确认完整结果")
@@ -488,20 +532,27 @@ class WebAdvisors:
                                  duration_seconds=round(time.monotonic() - began, 2))
         except Exception as exc:
             state = self.store.get(job["mode"], job["sid"], job["job_id"])["status"]
-            status = "uncertain" if state in {"sending", "sent"} else "requires_user" if getattr(exc, "requires_user", False) else "not_sent"
-            # Exception strings can contain page text, tokens or response bodies.
-            cdp_down = status == "not_sent" and (
-                isinstance(exc, (ConnectionError, OSError)) or "Client" in type(exc).__name__
-            )
-            message = (
-                "文本可能已进入网页或已发送，结果未知；若官网已生成回复，可在「网页顾问」面板点击“从官网读取已生成回复”，禁止自动重发。"
-                if status == "uncertain"
-                else "网页需要手动登录/处理验证码，或页面结构不匹配；未发送。"
-                if status == "requires_user"
-                else "未发送：本机专用浏览器未启动或 CDP 未连接。请先点击工作台左侧「网页顾问 → 打开专用登录窗口…」（并在官网手动登录），再重试。"
-                if cdp_down
-                else "未发送：请检查专用浏览器、CDP 地址、网站连接及超时。"
-            )
+            if isinstance(exc, BrowserLaunchError) and state not in {"sending", "sent"}:
+                status = "requires_user" if exc.launch_status == "requires_user" else "not_sent"
+                detail = str(exc)
+                message = detail if detail.startswith("未发送") else f"未发送：{detail}"
+                if status == "not_sent" and "打开专用登录窗口" not in message:
+                    message = f"{message} 请检查「网页顾问 → 打开专用登录窗口…」后再重试。"
+            else:
+                status = "uncertain" if state in {"sending", "sent"} else "requires_user" if getattr(exc, "requires_user", False) else "not_sent"
+                # Exception strings can contain page text, tokens or response bodies.
+                cdp_down = status == "not_sent" and (
+                    isinstance(exc, (ConnectionError, OSError)) or "Client" in type(exc).__name__
+                )
+                message = (
+                    "文本可能已进入网页或已发送，结果未知；若官网已生成回复，可在「网页顾问」面板点击“从官网读取已生成回复”，禁止自动重发。"
+                    if status == "uncertain"
+                    else "网页需要手动登录/处理验证码，或页面结构不匹配；未发送。"
+                    if status == "requires_user"
+                    else "未发送：本机专用浏览器未启动或 CDP 未连接。请先点击工作台左侧「网页顾问 → 打开专用登录窗口…」（并在官网手动登录），再重试。"
+                    if cdp_down
+                    else "未发送：请检查专用浏览器、CDP 地址、网站连接及超时。"
+                )
             report = self.report(job, status, message, error_type=type(exc).__name__)
         progress = self.store.get(job["mode"], job["sid"], job["job_id"])["report"] or {}
         report["browser"] = progress.get("browser", {})
@@ -539,9 +590,14 @@ def agent_tools(model, root, mode, on_event=None, cancelled=None):
         frozen_config = web_advisor_config(job["payload"]["config"])
         if job["status"] == "prepared":
             advisors.event(job, "prepared")
+            browser_note = (
+                f"{frozen_config['browser_type']}（若专用浏览器未运行，批准后将自动拉起已保存登录态的项目专用窗口）"
+                if frozen_config["browser_type"] == "dedicated" and frozen_config["dedicated_profile"]
+                else frozen_config["browser_type"]
+            )
             decision = interrupt({"action_requests": [{"name": "ask_web_advisor", "args": request,
                 "description": f"外发到 {job['payload']['target']}。无文件上传；以下为冻结文本，后续文件变动不会替换它。\n"
-                               f"浏览器：{frozen_config['browser_type']}；本机 CDP：{frozen_config['cdp_endpoint']}；"
+                               f"浏览器：{browser_note}；本机 CDP：{frozen_config['cdp_endpoint']}；"
                                f"网页代理选择：{frozen_config['proxy_mode']} {frozen_config['proxy_url'] if frozen_config['proxy_mode'] == 'custom' else ''}"
                                "（已启动浏览器的实际出站代理需自行核实）。\n"
                                f"SHA256: {job['payload']['body_sha256']}\n\n{job['payload']['body']}"}],
