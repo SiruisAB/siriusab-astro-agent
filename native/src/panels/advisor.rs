@@ -10,6 +10,7 @@ pub(super) struct Advisor {
     pub image: Option<egui::ColorImage>,
     pub texture: Option<egui::TextureHandle>,
     action: String,
+    lock_job: String,
     pub(super) next_status_poll: Option<Instant>,
     pub(super) next_image_poll: Option<Instant>,
 }
@@ -134,18 +135,69 @@ impl Panels {
         ui.horizontal_wrapped(|ui| {
             if ui.button("刷新连接").clicked() {
                 self.get(tx, "advisor_browser", "/api/web-advisors/browser", vec![]);
+                self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
             }
             if ui.button("刷新当前会话任务").clicked() {
                 self.session_get(tx, "advisor_jobs", "web-advisors");
+                self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
             }
             if ui
                 .add_enabled(!locked, egui::Button::new("打开专用登录窗口…"))
                 .clicked()
             {
                 self.advisor.action = "login".into();
+                self.advisor.lock_job.clear();
                 self.advisor.confirm = false;
             }
         });
+        let locks = self.value("advisor_locks");
+        let lock_rows = rows(&locks);
+        if !lock_rows.is_empty() {
+            ui.add_space(6.0);
+            crate::theme::banner(
+                ui,
+                crate::theme::WARNING_SOFT,
+                crate::theme::WARNING,
+                |ui| {
+                    ui.colored_label(
+                        crate::theme::WARNING,
+                        "检测到全局网页顾问队列锁（包含其他会话中未核实的任务），该渠道在新请求时会拒绝发送直至解除：",
+                    );
+                    for lock in lock_rows {
+                        let jid = string(&lock["job_id"]);
+                        let provider = string(&lock["provider"]);
+                        let status = advisor_status(lock["status"].as_str().unwrap_or(""));
+                        let mode_name = string(&lock["mode"]);
+                        let lock_sid = string(&lock["sid"]);
+                        let url = string(&lock["url"]);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{provider} · {status} · 模式 {mode_name} · 会话 {lock_sid} · {jid}"
+                                ))
+                                .strong(),
+                            );
+                            if lock["has_target"] == true
+                                && ui.small_button("从官网读取并解除…").clicked()
+                            {
+                                self.advisor.action = "lock_collect".into();
+                                self.advisor.lock_job = jid.clone();
+                                self.advisor.confirm = false;
+                            }
+                            if ui.small_button("解除此队列锁…").clicked() {
+                                self.advisor.action = "lock_resolve".into();
+                                self.advisor.lock_job = jid.clone();
+                                self.advisor.confirm = false;
+                            }
+                        });
+                        if !url.is_empty() {
+                            ui.small(format!("网页会话：{url}"));
+                        }
+                    }
+                },
+            );
+            ui.add_space(6.0);
+        }
         let jobs = self.value("advisor_jobs");
         let mut selected = None;
         for job in rows(&jobs) {
@@ -240,10 +292,10 @@ impl Panels {
                     "将开启每两秒更新一次的只读官网画面。服务端会拒绝登录、密码或验证码输入区域；画面不保存、不发送给模型。"
                 }
                 "focus" => "将切换到此任务对应的官网标签页；不会重发内容。",
-                "collect" => {
+                "collect" | "lock_collect" => {
                     "将从本次任务对应的官网标签页只读读取已生成的回复并解除队列；不会重发问题。读取结果仍须人工核验。"
                 }
-                "resolve" => {
+                "resolve" | "lock_resolve" => {
                     "仅当你已在浏览器人工核实发送/完成状态时解除队列。不会重发，也不代表任务成功。"
                 }
                 _ => "",
@@ -262,8 +314,8 @@ impl Panels {
                                 "login" => "确认打开专用登录窗口",
                                 "preview" => "确认只读截图",
                                 "focus" => "确认切换标签页",
-                                "collect" => "确认读取网页回复并解除队列",
-                                "resolve" => "确认人工核验并解除队列",
+                                "collect" | "lock_collect" => "确认读取网页回复并解除队列",
+                                "resolve" | "lock_resolve" => "确认人工核验并解除队列",
                                 _ => "确认",
                             }),
                         )
@@ -277,6 +329,24 @@ impl Panels {
                                 vec![],
                                 json!({"confirmed":true}),
                             );
+                        } else if action == "lock_collect" || action == "lock_resolve" {
+                            let suffix = if action == "lock_collect" {
+                                "collect"
+                            } else {
+                                "resolve"
+                            };
+                            let path = format!(
+                                "/api/web-advisors/{}/{}",
+                                segment(&self.advisor.lock_job),
+                                suffix
+                            );
+                            let payload = if action == "lock_resolve" {
+                                json!({"verified":true})
+                            } else {
+                                json!({"confirmed":true})
+                            };
+                            self.post(tx, "advisor_action", &path, vec![], payload);
+                            self.advisor.lock_job.clear();
                         } else {
                             let path = self.session_path(&format!(
                                 "web-advisors/{}/{}",

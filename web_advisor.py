@@ -264,60 +264,133 @@ class WebAdvisorStore:
             if report["status"] != "uncertain":
                 db.execute("DELETE FROM web_leases WHERE job_id=?", (job["job_id"],))
 
+    def _finish_resolved(self, db, job, jid):
+        report = {**(job["report"] or {}), "job_id": jid, "provider": job["request"]["provider"],
+                  "status": "resolved", "advisory_untrusted": True, "user_verified": True,
+                  "message": "用户已核实网页，解除队列；未重发，也未改变原执行结果"}
+        db.execute("UPDATE web_jobs SET status='resolved',report_json=?,updated=? WHERE job_id=?",
+                   (json.dumps(report, ensure_ascii=False), time.time(), jid))
+        db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
+
+    def _finish_collected(self, db, job, jid, answer, url=""):
+        prior = job["report"] or {}
+        browser = {**prior.get("browser", {})}
+        if url:
+            browser["url"] = url
+        report = {
+            **prior,
+            "job_id": jid,
+            "provider": job["request"]["provider"],
+            "status": "resolved",
+            "advisory_untrusted": True,
+            "user_verified": True,
+            "user_collected": True,
+            "answer": answer,
+            "conversation_url": url or prior.get("conversation_url", ""),
+            "browser": browser,
+            "message": f"已从官网标签页只读提取回复（{len(answer)} 字）并解除队列；未重发，结果仍须人工核验。",
+        }
+        report.pop("partial_unverified", None)
+        db.execute("UPDATE web_jobs SET status='resolved',report_json=?,updated=? WHERE job_id=?",
+                   (json.dumps(report, ensure_ascii=False), time.time(), jid))
+        db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
+
+    def get_by_id(self, jid):
+        with closing(self._conn()) as db:
+            row = db.execute("SELECT * FROM web_jobs WHERE job_id=?", (jid,)).fetchone()
+        if not row:
+            raise LookupError("顾问任务不存在")
+        return self.unpack(row)
+
+    def blocking_job(self, config, provider):
+        resource = digest([config["cdp_endpoint"], provider])
+        with closing(self._conn()) as db:
+            row = db.execute(
+                "SELECT j.* FROM web_leases l JOIN web_jobs j ON l.job_id = j.job_id WHERE l.resource=?",
+                (resource,),
+            ).fetchone()
+        return self.unpack(row) if row else None
+
+    def list_locks(self):
+        with closing(self._conn()) as db:
+            rows = db.execute(
+                "SELECT l.resource, j.* FROM web_leases l LEFT JOIN web_jobs j ON l.job_id = j.job_id ORDER BY j.updated DESC"
+            ).fetchall()
+        items = []
+        for row in rows:
+            if not row["job_id"]:
+                continue
+            job = self.unpack(row)
+            report = job.get("report") or {}
+            browser = report.get("browser") or {}
+            items.append({
+                "resource": row["resource"],
+                "job_id": job["job_id"],
+                "mode": job["mode"],
+                "sid": job["sid"],
+                "provider": job["request"]["provider"],
+                "status": job["status"],
+                "updated": job["updated"],
+                "url": browser.get("url") or report.get("conversation_url") or "",
+                "has_target": bool(browser.get("target_id")),
+                "partial_preview": (report.get("partial_answer") or "")[:120],
+            })
+        return items
+
+    def _resolve_row(self, db, row, jid):
+        job = self.unpack(row)
+        stale = time.time() - job["updated"] > job["payload"]["config"]["timeout"] + 30
+        if job["status"] != "uncertain" and not (job["status"] in ACTIVE and stale):
+            raise ValueError("任务尚在执行或不是待核实任务，不能解除队列")
+        self._finish_resolved(db, job, jid)
+
     def resolve(self, mode, sid, jid):
         with closing(self._conn()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM web_jobs WHERE mode=? AND sid=? AND job_id=?", (mode, sid, jid)).fetchone()
             if not row:
                 raise LookupError("顾问任务不属于当前会话")
-            job = self.unpack(row)
-            stale = time.time() - job["updated"] > job["payload"]["config"]["timeout"] + 30
-            if job["status"] != "uncertain" and not (job["status"] in ACTIVE and stale):
-                raise ValueError("任务尚在执行或不是待核实任务，不能解除队列")
-            report = {**(job["report"] or {}), "job_id": jid, "provider": job["request"]["provider"],
-                      "status": "resolved", "advisory_untrusted": True, "user_verified": True,
-                      "message": "用户已核实网页，解除队列；未重发，也未改变原执行结果"}
-            db.execute("UPDATE web_jobs SET status='resolved',report_json=?,updated=? WHERE job_id=?", (json.dumps(report, ensure_ascii=False), time.time(), jid))
-            db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
+            self._resolve_row(db, row, jid)
         return self.get(mode, sid, jid)
 
-    def collect_reply(self, mode, sid, jid, answer, *, url="", secrets=()):
+    def resolve_by_id(self, jid):
+        with closing(self._conn()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM web_jobs WHERE job_id=?", (jid,)).fetchone()
+            if not row:
+                raise LookupError("顾问任务不存在")
+            self._resolve_row(db, row, jid)
+        return self.get_by_id(jid)
+
+    def _collect_row(self, db, row, jid, answer, *, url="", secrets=()):
         answer = redact_answer(answer or "", secrets).strip()
         if not answer:
             raise ValueError("网页中尚未检测到有效回复文本")
         if len(answer.encode()) > MAX_ANSWER:
             raise ValueError("网页回答超过保存上限，不能完整保存")
+        job = self.unpack(row)
+        stale = time.time() - job["updated"] > job["payload"]["config"]["timeout"] + 30
+        if job["status"] not in {"uncertain", "resolved"} and not (job["status"] in ACTIVE and stale):
+            raise ValueError("仅支持对超时、结果未知或已核实任务读取网页回复")
+        self._finish_collected(db, job, jid, answer, url=url)
+
+    def collect_reply(self, mode, sid, jid, answer, *, url="", secrets=()):
         with closing(self._conn()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM web_jobs WHERE mode=? AND sid=? AND job_id=?", (mode, sid, jid)).fetchone()
             if not row:
                 raise LookupError("顾问任务不属于当前会话")
-            job = self.unpack(row)
-            stale = time.time() - job["updated"] > job["payload"]["config"]["timeout"] + 30
-            if job["status"] not in {"uncertain", "resolved"} and not (job["status"] in ACTIVE and stale):
-                raise ValueError("仅支持对超时、结果未知或已核实任务读取网页回复")
-            prior = job["report"] or {}
-            browser = {**prior.get("browser", {})}
-            if url:
-                browser["url"] = url
-            report = {
-                **prior,
-                "job_id": jid,
-                "provider": job["request"]["provider"],
-                "status": "resolved",
-                "advisory_untrusted": True,
-                "user_verified": True,
-                "user_collected": True,
-                "answer": answer,
-                "conversation_url": url or prior.get("conversation_url", ""),
-                "browser": browser,
-                "message": f"已从官网标签页只读提取回复（{len(answer)} 字）并解除队列；未重发，结果仍须人工核验。",
-            }
-            report.pop("partial_unverified", None)
-            db.execute("UPDATE web_jobs SET status='resolved',report_json=?,updated=? WHERE job_id=?",
-                       (json.dumps(report, ensure_ascii=False), time.time(), jid))
-            db.execute("DELETE FROM web_leases WHERE job_id=?", (jid,))
+            self._collect_row(db, row, jid, answer, url=url, secrets=secrets)
         return self.get(mode, sid, jid)
+
+    def collect_reply_by_id(self, jid, answer, *, url="", secrets=()):
+        with closing(self._conn()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM web_jobs WHERE job_id=?", (jid,)).fetchone()
+            if not row:
+                raise LookupError("顾问任务不存在")
+            self._collect_row(db, row, jid, answer, url=url, secrets=secrets)
+        return self.get_by_id(jid)
 
 
 class WebAdvisors:
@@ -356,8 +429,33 @@ class WebAdvisors:
         end = time.monotonic() + 15
         self.event(job, "queued")
         while not self.store.try_start(job):
+            blocker = self.store.blocking_job(job["payload"]["config"], job["request"]["provider"])
+            if blocker and blocker["status"] == "uncertain":
+                b_rep = blocker.get("report") or {}
+                b_url = (b_rep.get("browser") or {}).get("url") or b_rep.get("conversation_url") or ""
+                report = self.report(
+                    job,
+                    "busy",
+                    f"该网页渠道（{job['request']['provider']}）正被历史结果未知任务 {blocker['job_id']}（模式 {blocker['mode']} · 会话 {blocker['sid']}）锁定；"
+                    "未发送。请先在左侧「网页顾问」面板核实并解除该队列锁后再试。",
+                    blocking_job_id=blocker["job_id"],
+                    blocking_mode=blocker["mode"],
+                    blocking_sid=blocker["sid"],
+                    blocking_url=b_url,
+                )
+                self.store.finish(job, report)
+                return report
             if self.cancelled() or time.monotonic() >= end:
-                report = self.report(job, "busy", "该网页渠道忙或有结果未知任务；未发送。请检查顾问任务列表，不要绕过队列。")
+                extra = (
+                    {
+                        "blocking_job_id": blocker["job_id"],
+                        "blocking_mode": blocker["mode"],
+                        "blocking_sid": blocker["sid"],
+                    }
+                    if blocker
+                    else {}
+                )
+                report = self.report(job, "busy", "该网页渠道忙或有结果未知任务；未发送。请检查左侧「网页顾问」面板中的队列锁。", **extra)
                 self.store.finish(job, report)
                 return report
             time.sleep(0.2)
@@ -392,9 +490,18 @@ class WebAdvisors:
             state = self.store.get(job["mode"], job["sid"], job["job_id"])["status"]
             status = "uncertain" if state in {"sending", "sent"} else "requires_user" if getattr(exc, "requires_user", False) else "not_sent"
             # Exception strings can contain page text, tokens or response bodies.
-            message = ("文本可能已进入网页或已发送，结果未知；若官网已生成回复，可在「网页顾问」面板点击“从官网读取已生成回复”，禁止自动重发。" if status == "uncertain" else
-                       "网页需要手动登录/处理验证码，或页面结构不匹配；未发送。" if status == "requires_user" else
-                       "未发送：请检查专用浏览器、CDP 地址、网站连接及超时。")
+            cdp_down = status == "not_sent" and (
+                isinstance(exc, (ConnectionError, OSError)) or "Client" in type(exc).__name__
+            )
+            message = (
+                "文本可能已进入网页或已发送，结果未知；若官网已生成回复，可在「网页顾问」面板点击“从官网读取已生成回复”，禁止自动重发。"
+                if status == "uncertain"
+                else "网页需要手动登录/处理验证码，或页面结构不匹配；未发送。"
+                if status == "requires_user"
+                else "未发送：本机专用浏览器未启动或 CDP 未连接。请先点击工作台左侧「网页顾问 → 打开专用登录窗口…」（并在官网手动登录），再重试。"
+                if cdp_down
+                else "未发送：请检查专用浏览器、CDP 地址、网站连接及超时。"
+            )
             report = self.report(job, status, message, error_type=type(exc).__name__)
         progress = self.store.get(job["mode"], job["sid"], job["job_id"])["report"] or {}
         report["browser"] = progress.get("browser", {})

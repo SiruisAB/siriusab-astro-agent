@@ -17,7 +17,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import browser_env
 import web_browser
-from web_advisor import WebAdvisorStore
+from web_advisor import WebAdvisorStore, WebAdvisors
+from workbench_settings import WorkbenchSettings
 from workspace import create_app
 
 
@@ -229,6 +230,91 @@ class WebAdvisorCollectEndpointTests(unittest.IsolatedAsyncioTestCase):
             headers={"Origin": origin},
         )
         self.assertEqual(r_no_confirm.status, 400)
+
+    async def test_cross_session_locks_endpoint_fast_fail_and_global_resolve(self):
+        from chatstore import ChatStore
+        import time
+
+        store = WebAdvisorStore(self.root)
+        chat_db = ChatStore(self.root / ".workbench" / "agent.db")
+        sid_a = chat_db.create_session("session A")
+        sid_b = chat_db.create_session("session B")
+        cfg = {
+            "enabled": True,
+            "cdp_endpoint": "http://127.0.0.1:59992",
+            "dedicated_profile": True,
+            "providers": ["gemini"],
+            "timeout": 180,
+            "browser_type": "dedicated",
+            "proxy_mode": "system",
+            "proxy_url": "",
+            "fingerprint_proxy_confirmed": False,
+        }
+        settings = WorkbenchSettings(self.root)
+        cur = settings.load()
+        cur["web_advisor"] = {**cur["web_advisor"], **cfg}
+        settings.save(cur, cur["revision"])
+
+        job_a = store.prepare(
+            "agent", sid_a, "rA", "cA",
+            {"provider": "gemini", "task": "qA", "source_files": []},
+            lambda: {"body": "qA", "sources": [], "config": cfg, "target": "https://gemini.google.com/app", "body_sha256": "hA"},
+        )
+        store.phase(job_a, "approved")
+        assert store.try_start(job_a)
+        store.phase(job_a, "sending")
+        store.browser_note(job_a, target_id="TAB_A", url="https://gemini.google.com/app/convA")
+        store.finish(job_a, {
+            "job_id": job_a["job_id"], "provider": "gemini", "status": "uncertain",
+            "message": "timeout", "browser": {"target_id": "TAB_A", "url": "https://gemini.google.com/app/convA"},
+        })
+
+        # 1. Session B must see the lock via /api/web-advisors/locks even though job_a belongs to sid_a
+        locks_resp = await self.client.get("/api/web-advisors/locks")
+        self.assertEqual(locks_resp.status, 200)
+        locks = await locks_resp.json()
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(locks[0]["job_id"], job_a["job_id"])
+        self.assertEqual(locks[0]["sid"], sid_a)
+
+        # 2. Executing job_b must fail fast (< 2s, not 15s wait) and surface blocking job details
+        job_b = store.prepare(
+            "agent", sid_b, "rB", "cB",
+            {"provider": "gemini", "task": "qB", "source_files": []},
+            lambda: {"body": "qB", "sources": [], "config": cfg, "target": "https://gemini.google.com/app", "body_sha256": "hB"},
+        )
+        store.phase(job_b, "approved")
+        t0 = time.monotonic()
+        rep_b = await asyncio.to_thread(WebAdvisors(self.root).execute, job_b)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual(rep_b["status"], "busy")
+        self.assertEqual(rep_b["blocking_job_id"], job_a["job_id"])
+        self.assertIn(job_a["job_id"], rep_b["message"])
+
+        # 3. Unlock globally via /api/web-advisors/{jid}/resolve
+        origin = f"http://{self.server.host}:{self.server.port}"
+        res = await self.client.post(
+            f"/api/web-advisors/{job_a['job_id']}/resolve",
+            json={"verified": True},
+            headers={"Origin": origin},
+        )
+        self.assertEqual(res.status, 200)
+        locks_after = await (await self.client.get("/api/web-advisors/locks")).json()
+        self.assertEqual(locks_after, [])
+
+        # 4. When CDP is not running, execute reports clear not_sent guidance
+        async def fail_cdp(*_a, **_kw):
+            raise ConnectionError("CDP 服务不可用")
+
+        job_c = store.prepare(
+            "agent", sid_b, "rC", "cC",
+            {"provider": "gemini", "task": "qC", "source_files": []},
+            lambda: {"body": "qC", "sources": [], "config": cfg, "target": "https://gemini.google.com/app", "body_sha256": "hC"},
+        )
+        store.phase(job_c, "approved")
+        rep_c = await asyncio.to_thread(WebAdvisors(self.root, adapter=fail_cdp).execute, job_c)
+        self.assertEqual(rep_c["status"], "not_sent")
+        self.assertIn("打开专用登录窗口", rep_c["message"])
 
 
 class RealChromiumGeminiMockTests(unittest.IsolatedAsyncioTestCase):

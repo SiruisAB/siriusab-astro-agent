@@ -128,6 +128,9 @@ impl Panels {
             if !self.loading("advisor_jobs") {
                 self.session_get(tx, "advisor_jobs", "web-advisors");
             }
+            if !self.loading("advisor_locks") {
+                self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
+            }
             if !self.advisor.job.is_empty() && !self.loading("advisor_detail") {
                 self.load_advisor_detail(tx);
             }
@@ -453,6 +456,7 @@ impl Panels {
                     .to_owned();
                 self.advisor.confirm = false;
                 self.get(tx, "advisor_browser", "/api/web-advisors/browser", vec![]);
+                self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
                 self.session_get(tx, "advisor_jobs", "web-advisors");
                 if !self.advisor.job.is_empty() {
                     self.load_advisor_detail(tx);
@@ -627,6 +631,7 @@ impl Panels {
             Page::Experiments => self.refresh_experiments(tx),
             Page::Advisor => {
                 self.get(tx, "advisor_browser", "/api/web-advisors/browser", vec![]);
+                self.get(tx, "advisor_locks", "/api/web-advisors/locks", vec![]);
                 self.session_get(tx, "advisor_jobs", "web-advisors");
             }
             _ => {}
@@ -658,6 +663,8 @@ fn global_key(key: &str) -> bool {
         || key.starts_with("files:")
         || key == "preview"
         || key == "advisor_browser"
+        || key == "advisor_locks"
+        || key == "advisor_action"
 }
 pub fn segment(value: &str) -> String {
     value
