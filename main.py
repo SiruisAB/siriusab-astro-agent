@@ -1,6 +1,6 @@
-"""天文 Agent 核心引擎与命令行入口（图形工作台默认使用 Rust 原生工作台 `启动原生工作台.bat` 或 `workspace.py`）。
+"""天文 Agent 工作台的核心引擎。
 
-四种模式（运行中用 /mode 切换，或启动时 --mode <名称>，--chat 等价于 --mode chat）：
+工作台提供四种模式：
 
 - agent    通用模式：查天体数据、算坐标、执行 shell（需审批），工具循环
 - research 科研构思：提出有新意的科学 idea、设计验证路径（仅查询类工具）
@@ -9,26 +9,15 @@
 
 每个模式是独立的 agent 实例：各自的提示词、工具子集、对话记忆互不共享。
 
-模型支持多档案热切换：.env 中用 MODEL_NAME_<名字> 定义附加档案，运行中 /model <名字>
-切换（或启动时 --model <名字>）。对话历史存在 sessions.db，与模型无关——新模型读取
-完整历史即可无缝衔接此前进展。
-
-运行前：复制 .env.example 为 .env 并填入你的 API key。
+用户可在工作台设置中管理模型档案，并在对话中切换模型。
 """
 
-import base64
-import io
-import mimetypes
 import os
-import re
 import sqlite3
-import sys
 import uuid
-import zipfile
 from pathlib import Path
 
 from dotenv import load_dotenv
-from deepagents.backends import FilesystemBackend
 from deepagents.middleware import FilesystemMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from langchain.agents import create_agent
@@ -46,8 +35,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from chatstore import PLACEHOLDER_TITLE, ChatHistoryChanged, ChatStore
-from compact import compact_focus, compact_session, compression_result, content_text, observe_qwen, plan_compaction, summarize, summary_message
+from chatstore import ChatHistoryChanged, ChatStore
+from compact import content_text, observe_qwen
 from model_endpoints import resolve_endpoint
 from tools import get_tools, project_root
 from approval_policy import interrupt_config, permission_middleware, restricted_filesystem_backend
@@ -70,17 +59,7 @@ from mode_prompts import (
     SYSTEM_PROMPT,
 )
 
-from attachments import (  # noqa: F401 - re-exported for legacy callers
-    _artifact_auto_fetch,
-    _compose_question,
-    _history_note,
-    _read_attachment,
-    _split_attachments,
-    artifact_note,
-    enrich_error,
-    fetch_artifacts,
-)
-from cli_repl import HELP_TEXT, _repl, handle_command, session_command  # noqa: F401
+from attachments import _compose_question, _history_note, _split_attachments
 
 # ========== 模式配置：提示词 + 工具子集 ==========
 
@@ -399,7 +378,7 @@ def chat_reply(
     两阶段时附件分流：文本类两轮都发（终答要核对原文）；图片/PDF/压缩包只在
     草稿轮发，终答阶段注明以草稿引用为准（避免视觉负载翻倍）。
     on_draft / on_answer：草稿、终答阶段的流式增量回调（对话界面传，
-    逐段渲染；REPL 不传即无流式）。
+    逐段渲染）。不传回调时一次性返回回复。
     profile_name：当前模型档案名，分档案开关（PDF_MODE_<档案> 等）靠它生效。
     环境变量 CHAT_TWO_STAGE=0 时切换为单阶段直答（1~2 次模型调用，更省）。
     返回 (回复文本, 思考过程 dict)：
@@ -616,131 +595,3 @@ def load_chat_session(ctx: dict, sid: str) -> None:
     ctx["context_prefix_count"] = prefix
     ctx["saved_message_count"] = len(messages)
     ctx["memory_token"] = token
-
-
-def compact_command(text: str, mode: str, ctx: dict) -> dict:
-    """Compact the current chat session or persistent agent thread without a tool loop."""
-    focus = compact_focus(text)
-    if focus is None:
-        raise ValueError("用法：/compact [保留重点]")
-    if mode == "chat":
-        # Unsaved model handoff notes remain in the active context after compaction.
-        prefix = ctx.get("context_prefix_count", 0)
-        active_saved = ctx["saved_message_count"] - prefix + (1 if prefix else 0)
-        pending = ctx["chat_history"][active_saved:]
-        result = compact_session(ctx["store"], ctx["session_id"], ctx["model"], focus)
-        if result["changed"]:
-            load_chat_session(ctx, ctx["session_id"])
-            ctx["chat_history"].extend(pending)
-        return result
-
-    from langchain_core.messages import RemoveMessage
-    from langgraph.graph.message import REMOVE_ALL_MESSAGES
-    from tools import _archive_block
-
-    agents = ctx["agents"]
-    custom = ctx["custom_prompts"].get(mode, "")
-    if mode not in agents or agents[mode]["model"] != ctx["current"] or agents[mode]["custom"] != custom:
-        agent, config = build_agent(ctx["model"], mode, custom)
-        agents[mode] = {"agent": agent, "config": config, "model": ctx["current"], "custom": custom}
-    record = agents[mode]
-    agent, config = record["agent"], record["config"]
-    snapshot = agent.get_state(config)
-    if snapshot.next:
-        raise RuntimeError("当前任务尚未结束，请完成任务或命令审批后再执行 /compact。")
-    messages = snapshot.values.get("messages", [])
-    cut, reason = plan_compaction(messages)
-    if not cut:
-        return {"changed": False, "text": reason}
-    summary_model = observe_qwen(ctx["model"], lambda raw: _archive_block(
-        config["configurable"]["thread_id"], "Qwen 原始压缩响应", raw))
-    summary = summarize(summary_model, messages[:cut], focus)
-    # Preserve any system messages; each protected human turn keeps all its tool results.
-    systems = [m for m in messages[:cut] if isinstance(m, SystemMessage)]
-    after = [*systems, summary_message(summary), *messages[cut:]]
-    result = compression_result(messages, after, summary, cut)
-    if not result["changed"]:
-        return result
-    if agent.get_state(config).config != snapshot.config:
-        raise ChatHistoryChanged("压缩期间任务已更新，请重新执行 /compact。")
-    block = _archive_block(config["configurable"]["thread_id"], summary, messages[:cut])
-    after[len(systems)] = summary_message(
-        f"原文归档：decompress('{block}')；search_context 可检索归档。\n{summary}")
-    result = compression_result(messages, after, summary, cut)
-    if not result["changed"]:
-        return result
-    agent.update_state(config, {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *after]})
-    return result
-
-
-def main():
-    if "--doctor" in sys.argv:
-        import doctor
-
-        raise SystemExit(doctor.main([arg for arg in sys.argv[1:] if arg != "--doctor"]))
-    profiles = list_model_profiles()
-    agents = {}  # 模式名 -> (agent, config)，首次使用时懒创建
-
-    # 启动参数：--chat 等价于 --mode chat；--mode <名称> 进入指定模式；
-    # --model <档案名> 指定初始模型；--prompt "<内容>" 为启动模式预置附加提示词；
-    # --repl 使用旧式逐行交互（默认是对话式界面）
-    mode = "agent"
-    if "--chat" in sys.argv:
-        mode = "chat"
-    for i, arg in enumerate(sys.argv):
-        if arg == "--mode" and i + 1 < len(sys.argv) and sys.argv[i + 1] in MODE_CONFIGS:
-            mode = sys.argv[i + 1]
-    start_profile = "default" if "default" in profiles else next(iter(profiles), "default")
-    for i, arg in enumerate(sys.argv):
-        if arg == "--model" and i + 1 < len(sys.argv) and sys.argv[i + 1] in profiles:
-            start_profile = sys.argv[i + 1]
-
-    try:
-        model = build_model(profiles.get(start_profile))
-    except ValueError as e:
-        raise SystemExit(f"{e}——请先在工作台设置中添加模型，或配置 .env 后再运行。")
-
-    custom_prompts: dict[str, str] = {}  # 模式名 -> 附加提示词（可有可无）
-    for i, arg in enumerate(sys.argv):
-        if arg == "--prompt" and i + 1 < len(sys.argv):
-            custom_prompts[mode] = sys.argv[i + 1]
-
-    # chat 多会话：启动时恢复最近使用的会话（消息存 sessions.db，重启不丢）
-    store = ChatStore(Path(__file__).resolve().parent / "sessions.db")
-    from knowledge_store import KnowledgeStore
-    knowledge_root = Path(__file__).resolve().parent
-    knowledge_stores = {"chat": store}
-    for knowledge_mode in ("agent", "research", "code"):
-        knowledge_path = knowledge_root / ".workbench" / f"{knowledge_mode}.db"
-        if knowledge_path.is_file():
-            knowledge_stores[knowledge_mode] = ChatStore(knowledge_path)
-    knowledge = KnowledgeStore(knowledge_root, knowledge_stores)
-    sessions = store.list_sessions()
-    if sessions:
-        session_id = sessions[0]["id"]
-        chat_history = store.load_messages(session_id)
-    else:
-        session_id = store.create_session()
-        chat_history = []
-
-    ctx = {  # 共享运行时状态：REPL 与对话界面共用，handle_command 直接修改其中的字段
-        "profiles": profiles,
-        "current": start_profile,
-        "model": model,
-        "agents": agents,
-        "store": store,  # chat 多会话存储
-        "session_id": session_id,
-        "chat_history": chat_history,
-        "saved_message_count": len(chat_history),  # 不含尚未保存的模型交接说明
-        "custom_prompts": custom_prompts,
-        "knowledge": knowledge,
-        "attachments": [],  # chat 模式的待附加文件（/file 管理）
-    }
-
-    load_chat_session(ctx, session_id)
-    _repl(mode, ctx)
-
-
-
-if __name__ == "__main__":
-    main()

@@ -18,13 +18,13 @@ astropy
 astroquery
 requests>=2.28
 
-# 可选：chat 模式用 /file 附加 PDF 时需要
+# 可选：chat 模式附加 PDF 时需要
 pypdf>=4.0
 
 # 可选：PDF_MODE=image 时需要（把 PDF 页渲染成 PNG）
 pypdfium2>=4.0
 
-# Office 文档提取（/file 与压缩包内的 docx/xlsx/pptx）
+# Office 文档提取（直接附加或位于压缩包内的 docx/xlsx/pptx）
 python-docx>=1.1
 openpyxl>=3.1
 python-pptx>=0.6

@@ -22,7 +22,7 @@
 - 记录工作台触发的 Shell 审批、SFTP 文件写入/重命名/删除、敏感配置与技能变更等事件至 `.workbench/audit.jsonl`（自动脱敏密钥并限制体积）。
 - 针对删除、覆盖、远程写等破坏性操作附带快照/回滚提示（如 Git 检出或预备份建议），可通过 `GET /api/audit` 与前端界面查看最近操作轨。
 
-## 5. 健康检查与自检（`/health`、`--doctor`）
+## 5. 健康检查与自检（`/health`、`doctor.py`）
 
 - `GET /health` 与 `GET /api/health` 返回服务状态、主/备前端标识、契约版本与各存储自检结果；
-- `python main.py --doctor`（或 `doctor.py`）可在启动前校验端口占用、核心 Python 依赖、PowerShell 7、SSH 私钥/配置目录权限以及所有 `.workbench/*.db` SQLite `quick_check` 完整性。
+- `python doctor.py` 可在启动前校验端口占用、核心 Python 依赖、PowerShell 7、SSH 私钥/配置目录权限以及所有 `.workbench/*.db` SQLite `quick_check` 完整性。

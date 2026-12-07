@@ -19,7 +19,6 @@ Astro Agent 采用“**本机 Python 推理/工具引擎 + Rust 原生主界面 
 3. **后端引擎与路由（根目录 + `workbench_routes/`）**：
    - `main.py`：四模式（`agent`/`research`/`code`/`chat`）LangChain/LangGraph 实例构建与对话流；
    - `attachments.py`：文本/图片/PDF/OOXML/压缩包解析与产物抓取；
-   - `cli_repl.py`：`--repl` 终端命令行交互；
    - `workspace.py`：本地回环校验、任务执行锁、对话 WebSocket `/api/run`、服务契约与生命周期管理；
    - `workbench_routes/`：`ssh_routes.py`、`experiment_routes.py`、`memory_routes.py`。
 4. **共享接口契约（`contracts/`）**：

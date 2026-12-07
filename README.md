@@ -17,14 +17,13 @@ Astro Agent.exe                :: 直接启动便携/桌面版（自动拉起或
 启动原生工作台.bat --build-only:: 仅编译 Release 可执行文件
 ```
 
-### 2. 轻量 Web 回退与命令行入口
+### 2. 轻量 Web 回退与环境自检
 
 ```bat
 启动.bat                       :: 打开 Web 回退界面（workspace.py --open，默认 127.0.0.1:8765）
 启动.bat --port 8766           :: 指定工作台端口
 启动.bat --no-warmup           :: 延迟加载任务引擎以加速冷启动
-.\.conda\Scripts\python.exe main.py --repl     :: 命令行交互模式
-.\.conda\Scripts\python.exe main.py --doctor   :: 运行环境与存储自检（端口/依赖/密钥权限/SQLite）
+.\.conda\Scripts\python.exe doctor.py         :: 运行环境与存储自检（端口/依赖/密钥权限/SQLite）
 ```
 
 > 本地依赖环境位于 `.conda\`（Python 3.12）；Shell 工具统一调用 **PowerShell 7 (`pwsh`)**。
@@ -50,7 +49,7 @@ Astro Agent.exe                :: 直接启动便携/桌面版（自动拉起或
 - [配置与模型档案](docs/configuration.md) — `.env` / `.workbench/settings.json`、多模型热切换、模式提示词、附件与 PDF 通道
 - [远程终端与 SFTP（SSH）](docs/ssh.md) — OpenSSH Config 导入、JumpHost、凭据保管、TOFU 指纹核验与 SFTP 编辑
 - [安全策略与审计](docs/security.md) — 审批模式、敏感路径隔离、命令审计日志（Audit Log）、只读子 Agent 与技能审阅
-- [开发与发布指南](docs/development.md) — 运行测试、环境自检（`--doctor`）、CI 检查、构建与 Windows 便携包分发
+- [开发与发布指南](docs/development.md) — 运行测试、环境自检（`doctor.py`）、CI 检查、构建与 Windows 便携包分发
 
 ---
 
@@ -68,7 +67,6 @@ astro-agent/
 ├── workspace.py          # 本地工作台 HTTP/WS 服务主入口
 ├── main.py               # 四模式 Agent 引擎核心
 ├── attachments.py        # 多模态附件、压缩包与 OOXML/PDF 处理
-├── cli_repl.py           # 命令行交互与斜杠命令
 ├── storage_base.py       # 统一 SQLite WAL 连接与原子文件写入基类
 ├── audit_log.py          # 操作审计日志（Audit Log）与回滚提示
 └── doctor.py             # 环境、连通性与存储健康自检
