@@ -36,7 +36,7 @@
 :: 编译 Release 版 Astro Agent（产出 native/target/release/astro-agent-workbench.exe 等）
 启动原生工作台.bat --build-only
 
-:: 生成 Windows 便携分发 ZIP（严格排除 tests/、plan.md、native/ 源码与 Cargo.lock、.git*、.env*、.workbench/*.db）
+:: 生成 Windows 便携分发 ZIP（严格排除 tests/、native/ 源码与 Cargo.lock、.git*、.env*、.workbench/*.db）
 .\.conda\Scripts\python.exe .workbench\native-distribution-20261130-003109\make_zip.py
 ```
 
