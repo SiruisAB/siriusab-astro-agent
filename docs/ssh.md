@@ -1,6 +1,6 @@
 # 远程终端与 SFTP（SSH 工作区）
 
-Rust 主界面与 Web 回退端均内置 WindTerm 风格的远程 SSH / SFTP 工作台（后端实现于 `ssh_store.py` 与 `ssh_manager.py`，路由位于 `workbench_routes/ssh_routes.py`）。
+Rust 原生界面内置 WindTerm 风格的远程 SSH / SFTP 工作台，后端实现位于 `ssh_store.py` 和 `ssh_manager.py`，路由位于 `workbench_routes/ssh_routes.py`。
 
 ## 核心功能
 

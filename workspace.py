@@ -1,4 +1,4 @@
-"""Local desktop-style workbench for the existing chat and agent engines."""
+"""Local backend for the Rust desktop workbench."""
 
 import argparse
 import asyncio
@@ -8,9 +8,7 @@ import json
 import os
 import queue
 import re
-import subprocess
 import threading
-import webbrowser
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -19,14 +17,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
-from markdown_it import MarkdownIt
-from pygments import highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
-from pygments.util import ClassNotFound
 
 from chatstore import ChatHistoryChanged, ChatStore
-import browser_env
 from compact import compact_focus, compact_session
 from model_profiles import environment_model_profiles
 from workbench_settings import SettingsChanged, WorkbenchSettings, normalize_reasoning_efforts
@@ -54,7 +46,6 @@ from ssh_manager import SshManager
 from mode_prompts import MODE_PROMPTS
 
 ROOT = Path(__file__).resolve().parent
-ASSETS = ROOT / "workbench_ui"
 MODES = ("chat", "agent", "research", "code")
 
 
@@ -83,17 +74,6 @@ def interaction_answers(messages):
     return extract(messages)
 
 
-def _highlight(code, language="", _attrs="", *, filename=""):
-    try:
-        lexer = (get_lexer_for_filename(filename, code, stripnl=False, ensurenl=False)
-                 if filename else get_lexer_by_name(language, stripnl=False, ensurenl=False))
-    except ClassNotFound:
-        return None
-    # Pygments escapes the source before inserting span tags.
-    return highlight(code, lexer, HtmlFormatter(nowrap=True, classprefix="syn-"))
-
-
-MARKDOWN = MarkdownIt("commonmark", {"html": False, "highlight": _highlight}).enable("table")
 PREVIEW_BYTES = 64 * 1024
 TEXT_EXTENSIONS = {
     ".csv", ".css", ".ecsv", ".html", ".ipynb", ".js", ".json", ".log", ".md",
@@ -393,7 +373,7 @@ def _message(message):
     if isinstance(message, HumanMessage):
         return {"role": "user", "text": text, "details": details}
     text = text or "（空回复）"
-    return {"role": "assistant", "markdown": text, "html": MARKDOWN.render(text), "details": details}
+    return {"role": "assistant", "markdown": text, "details": details}
 
 
 def _execute_turn(turn, store, sid, mode, profile_name, profile, question, attachments, tasks=None, resume=False, knowledge=None):
@@ -456,7 +436,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
         if focus is not None:
             turn.emit("status", text="正在压缩上下文…")
             result = compact_session(store, sid, model, focus)
-            turn.emit("compact", **result, html=MARKDOWN.render(result["text"]))
+            turn.emit("compact", **result)
             return
         if sid:
             history, context, prefix, memory_token = store.capture_context(sid)
@@ -569,7 +549,7 @@ def _execute_turn_impl(turn, store, sid, mode, profile_name, profile, question, 
                 tasks.update(mode, sid, record["run_id"], "complete")
         turn.control.check()
         answer = answer or "（空回复）"
-        turn.emit("done", markdown=answer, html=MARKDOWN.render(answer), thinking=thinking, user_replies=user_replies)
+        turn.emit("done", markdown=answer, thinking=thinking, user_replies=user_replies)
     except (TurnStopped, TurnDisconnected):
         # Do not roll back completed tools or auto-resume abandoned approvals.
         current_record = tasks.get(mode, sid) if record and tasks else None
@@ -779,17 +759,12 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
         return mode
 
     register_experiment_routes(routes, running, experiments, stores, read_mode)
-    @routes.get("/")
-    async def index(request):
-        return web.FileResponse(ASSETS / "index.html")
-
     @routes.get("/api/health")
     async def health(request):
         return web.json_response({"service": "astro-agent-workbench", "protocol": 2,
                                   "primary_frontend": "rust-native",
-                                  "fallback_frontend": "web-ui",
                                   "workspace": str(root), "engine": RUNTIME.snapshot(),
-                                  "capabilities": ["workspace_ui_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments", "ssh_workbench_v1", "mode_prompts_v1", "audit_log_v1", "api_schema_v1"],
+                                  "capabilities": ["native_workbench_v1", "session_archive", "projects", "approval_modes", "message_details_v1", "agent_attachments", "ssh_workbench_v1", "mode_prompts_v1", "audit_log_v1", "api_schema_v1"],
                                   "pid": os.getpid(), "source_changed": _source_revision() != source_revision})
 
     @routes.get("/health")
@@ -800,7 +775,6 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
             "service": "astro-agent-workbench",
             "protocol": 2,
             "primary_frontend": "rust-native",
-            "fallback_frontend": "web-ui",
             "workspace": str(root),
             "engine": RUNTIME.snapshot(),
             "ok": diag["ok"] and all(ok for ok, _ in store_checks.values()),
@@ -1157,14 +1131,12 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
         if not path.is_file():
             raise web.HTTPNotFound(text="文件不存在")
         extension = path.suffix.lower()
-        info = {"attach": extension in ATTACH_EXTENSIONS, "text": None, "html": None, "truncated": False}
+        info = {"attach": extension in ATTACH_EXTENSIONS, "text": None, "truncated": False}
         if extension in TEXT_EXTENSIONS:
             with path.open("rb") as source:
                 data = source.read(PREVIEW_BYTES + 1)
             info["text"] = data[:PREVIEW_BYTES].decode("utf-8-sig", errors="replace")
             info["truncated"] = len(data) > PREVIEW_BYTES
-            if extension not in {".csv", ".ecsv", ".log", ".tsv", ".txt"}:
-                info["html"] = await asyncio.to_thread(_highlight, info["text"], filename=path.name)
         return web.json_response(info)
 
     @routes.post("/api/attachments")
@@ -1304,7 +1276,6 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
 
     app = web.Application(middlewares=[_local_only], client_max_size=1024 * 1024)
     app.add_routes(routes)
-    app.router.add_static("/ui/", ASSETS, show_index=False)
     app.on_response_prepare.append(_set_headers)
     if owns_hub:
         async def close_projects(_app):
@@ -1332,37 +1303,6 @@ def create_app(root=ROOT, profiles=None, *, warmup=True, project_hub=None):
     return app
 
 
-def _open_window(url, root=ROOT):
-    """用本项目的浏览器内核打开工作台窗口，按屏幕等比缩放并居中。
-
-    浏览器由 browser_env.resolve() 统一解析：优先 ASTRO_APP_BROWSER 环境变量、
-    其次设置里的 browser_path，否则按「小内核优先」自动查找（便携 Chromium →
-    Thorium → Chromium → Edge → Chrome）。工作台窗口与网页顾问共用这同一个选择。
-
-    必须使用独立的 user-data-dir：复用用户默认 profile 时，Edge 会把命令
-    交给已在运行的浏览器进程，--window-size / --window-position 被忽略，
-    窗口会恢复成上次保存的任意尺寸和位置（实测 1920x1080 屏上得到
-    10,10,945x1012，完全不居中）。独立 profile 下这两个参数精确生效。
-    """
-    browser = browser_env.resolve(root) if os.name == "nt" else None
-    if browser is not None:
-        try:
-            from window_geometry import launch_bounds
-            x, y, width, height = launch_bounds()
-            profile = Path(root) / ".workbench" / "workbench-window-profile"
-            profile.mkdir(parents=True, exist_ok=True)
-            subprocess.Popen([browser, f"--app={url}",
-                              f"--window-size={width},{height}", f"--window-position={x},{y}",
-                              f"--user-data-dir={profile}",
-                              "--no-first-run", "--no-default-browser-check",
-                              "--disable-extensions", "--disable-component-update",
-                              "--disable-background-networking"])
-            return
-        except OSError:
-            pass
-    webbrowser.open(url)
-
-
 def _existing_workbench(port, root=ROOT):
     import json
     import urllib.error
@@ -1381,9 +1321,8 @@ def _existing_workbench(port, root=ROOT):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="天文 Agent 工作台")
+    parser = argparse.ArgumentParser(description="Astro Agent 原生工作台后端")
     parser.add_argument("--port", default=None, type=int, help="临时覆盖设置中保存的端口")
-    parser.add_argument("--open", action="store_true", help="打开工作台窗口")
     parser.add_argument("--no-warmup", action="store_true", help="首次发送时才加载任务引擎")
     args = parser.parse_args()
     if args.port is None:
@@ -1393,11 +1332,8 @@ def main():
             parser.error(str(exc))
     if not 1 <= args.port <= 65535:
         parser.error("端口应在 1 到 65535 之间")
-    url = f"http://127.0.0.1:{args.port}/"
     if _existing_workbench(args.port):
-        print(f"复用已启动的工作台：{url}")
-        if args.open:
-            _open_window(url)
+        print(f"复用已启动的工作台后端 http://127.0.0.1:{args.port}")
         return
     app = create_app(warmup=False)
 
@@ -1405,10 +1341,6 @@ def main():
         print(message)
         if not args.no_warmup:
             RUNTIME.start()
-        if args.open:
-            _open_window(url)
-
-    # aiohttp calls print only after TCPSite.start(): no fixed browser delay.
     web.run_app(app, host="127.0.0.1", port=args.port, access_log=None, print=when_listening)
 
 

@@ -140,12 +140,6 @@
           "title": "Primary Frontend",
           "type": "string"
         },
-        "fallback_frontend": {
-          "const": "web-ui",
-          "default": "web-ui",
-          "title": "Fallback Frontend",
-          "type": "string"
-        },
         "workspace": {
           "title": "Workspace",
           "type": "string"

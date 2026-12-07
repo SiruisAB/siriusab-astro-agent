@@ -5,10 +5,7 @@ langgraph>=1.2.24
 langgraph-checkpoint-sqlite
 deepagents>=0.7
 python-dotenv
-rich>=13
 aiohttp>=3.10
-markdown-it-py>=3.0
-Pygments>=2.17
 jsonschema>=4.18
 PyYAML>=6.0
 # qwen_runtime.py 直接导入（langchain-core 的传递依赖，但显式声明避免上游变更后断裂）

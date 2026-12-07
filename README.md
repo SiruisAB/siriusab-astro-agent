@@ -2,7 +2,7 @@
 
 基于 LangChain / LangGraph 的桌面端天文研究与工程助手：支持 SIMBAD / arXiv / ADS / Astropy 天文查询与计算、四档模式切换（`agent` / `research` / `code` / `chat`）、多模型热切换、三层上下文归档、WindTerm 风格远程 SSH/SFTP、科研知识与实验追踪。
 
-**主前端为 Rust 原生桌面工作台（`Astro Agent.exe` / `启动原生工作台.bat`）**，提供低延迟原生界面与高 DPI 自适应渲染；`workbench_ui/` 保留作为轻量 Web 回退端，两者共用同一本机 Python 后端与数据契约（`contracts/api_schema.json`）。
+**Rust 原生桌面工作台（`Astro Agent.exe` / `启动原生工作台.bat`）**提供低延迟原生界面与高 DPI 自适应渲染。工作台自动启动本机 Python 后端，并通过共享 API 契约通信（`contracts/api_schema.json`）。
 
 ---
 
@@ -17,12 +17,9 @@ Astro Agent.exe                :: 直接启动便携/桌面版（自动拉起或
 启动原生工作台.bat --build-only:: 仅编译 Release 可执行文件
 ```
 
-### 2. 轻量 Web 回退与环境自检
+### 2. 环境自检
 
 ```bat
-启动.bat                       :: 打开 Web 回退界面（workspace.py --open，默认 127.0.0.1:8765）
-启动.bat --port 8766           :: 指定工作台端口
-启动.bat --no-warmup           :: 延迟加载任务引擎以加速冷启动
 .\.conda\Scripts\python.exe doctor.py         :: 运行环境与存储自检（端口/依赖/密钥权限/SQLite）
 ```
 
@@ -45,7 +42,7 @@ Astro Agent.exe                :: 直接启动便携/桌面版（自动拉起或
 
 ## 文档目录
 
-- [系统架构与目录说明](docs/architecture.md) — Rust 主端、Web 回退端、后端模块拆分、持久化层与 API 契约
+- [系统架构与目录说明](docs/architecture.md) — Rust 原生端、后端模块、持久化层与 API 契约
 - [配置与模型档案](docs/configuration.md) — `.env` / `.workbench/settings.json`、多模型热切换、模式提示词、附件与 PDF 通道
 - [远程终端与 SFTP（SSH）](docs/ssh.md) — OpenSSH Config 导入、JumpHost、凭据保管、TOFU 指纹核验与 SFTP 编辑
 - [安全策略与审计](docs/security.md) — 审批模式、敏感路径隔离、命令审计日志（Audit Log）、只读子 Agent 与技能审阅
@@ -58,7 +55,6 @@ Astro Agent.exe                :: 直接启动便携/桌面版（自动拉起或
 ```text
 astro-agent/
 ├── native/               # Rust (egui/eframe) 原生桌面工作台源码（主前端）
-├── workbench_ui/         # 轻量 Web 回退前端（HTML/JS/CSS + 图标资源）
 ├── workbench_routes/     # 模块化 aiohttp HTTP/WebSocket 路由
 ├── contracts/            # 前后端共享 Pydantic Schema 与 api_schema.json
 ├── skills/               # 技能包与 _shared/ 公共运行库及科研/工程技能

@@ -83,7 +83,6 @@ class AuditAndContractTests(unittest.TestCase):
         self.assertEqual(generated, saved)
         health = HealthResponse(workspace=str(self.root), revision="r1", source_revision="s1")
         self.assertEqual(health.primary_frontend, "rust-native")
-        self.assertEqual(health.fallback_frontend, "web-ui")
 
     def test_skill_catalog_includes_astronomy_research_skills_and_skips_shared(self):
         repo_root = Path(__file__).resolve().parents[1]
@@ -155,7 +154,10 @@ class WorkbenchSecurityHttpTests(unittest.IsolatedAsyncioTestCase):
         health = await r_health.json()
         self.assertTrue(health["ok"])
         self.assertEqual(health["primary_frontend"], "rust-native")
-        self.assertEqual(health["fallback_frontend"], "web-ui")
+        client_health = await self.client.get("/api/health")
+        self.assertIn("native_workbench_v1", (await client_health.json())["capabilities"])
+        for path in ("/", "/ui/index.html"):
+            self.assertEqual((await self.client.get(path)).status, 404)
 
         r_schema = await self.client.get("/api/schema")
         self.assertEqual(r_schema.status, 200)

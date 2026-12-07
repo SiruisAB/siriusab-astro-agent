@@ -33,11 +33,8 @@
 ## 构建 Windows 原生可执行文件与便携包
 
 ```bat
-:: 编译 Release 版 Astro Agent（产出 native/target/release/astro-agent-workbench.exe 等）
+:: 编译 Release 版 Astro Agent（产出 .workbench/native-target/release/astro-agent-workbench.exe）
 启动原生工作台.bat --build-only
-
-:: 生成 Windows 便携分发 ZIP（严格排除 tests/、native/ 源码与 Cargo.lock、.git*、.env*、.workbench/*.db）
-.\.conda\Scripts\python.exe .workbench\native-distribution-20261130-003109\make_zip.py
 ```
 
-发行包会自动包含 `Astro Agent.exe`、核心 Python 引擎、`workbench_ui/` 回退资源、`contracts/`、`skills/`（含合并去重后的 `skills/_shared/`）与根级 `THIRD_PARTY_NOTICES.md`，并拒绝打包测试文件与本机隐私数据库。
+Windows 便携包包含 `Astro Agent.exe`、`.conda/` 中的 Python 运行时及依赖、Python 后端、`workbench_routes/`、`contracts/`、`skills/`、网页顾问启动脚本和第三方许可证。解压目录中的 `workspace.py` 与 `contracts/api_schema.json` 用于定位后端。打包时排除测试、开发源码、真实凭据和本机数据库。

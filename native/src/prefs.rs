@@ -262,7 +262,9 @@ pub(crate) fn find_project_root() -> Option<PathBuf> {
 
     for candidate in candidates {
         for ancestor in candidate.ancestors() {
-            if ancestor.join("workspace.py").is_file() && ancestor.join("启动.bat").is_file() {
+            if ancestor.join("workspace.py").is_file()
+                && ancestor.join("contracts/api_schema.json").is_file()
+            {
                 return Some(ancestor.to_path_buf());
             }
         }

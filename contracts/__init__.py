@@ -1,4 +1,4 @@
-"""Shared Pydantic API contracts for Python backend, Rust primary client, and Web fallback."""
+"""Shared Pydantic API contracts for the Python backend and Rust desktop client."""
 
 from .schemas import (
     CONTRACT_PATH,

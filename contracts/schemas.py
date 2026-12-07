@@ -1,4 +1,4 @@
-"""Canonical API payload schemas shared across backend, Rust desktop UI, and Web fallback."""
+"""Canonical API payload schemas shared by the Python backend and Rust desktop UI."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ class HealthResponse(BaseModel):
     service: Literal["astro-agent-workbench"] = "astro-agent-workbench"
     protocol: int = 2
     primary_frontend: Literal["rust-native"] = "rust-native"
-    fallback_frontend: Literal["web-ui"] = "web-ui"
     workspace: str
     engine: EngineStatus | dict[str, Any] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)

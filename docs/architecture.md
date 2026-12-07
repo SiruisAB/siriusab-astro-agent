@@ -2,7 +2,7 @@
 
 ## 整体分层
 
-Astro Agent 采用“**本机 Python 推理/工具引擎 + Rust 原生主界面 + 轻量 Web 回退界面**”的局域回环架构：
+Astro Agent 通过本机回环连接 **Rust 原生工作台**与 **Python 推理和工具引擎**。
 
 1. **主前端（`native/`）**：基于 Rust `eframe` / `egui` 的原生桌面客户端（`Astro Agent.exe`），连接 `127.0.0.1:<port>` 的本地服务。按功能拆分为：
    - `native/src/main.rs`：主窗口与交互调度；
@@ -11,18 +11,13 @@ Astro Agent 采用“**本机 Python 推理/工具引擎 + Rust 原生主界面 
    - `native/src/network.rs`：HTTP/WebSocket 通信与后端生命周期探针；
    - `native/src/panels/`：对话、设置、文件浏览、记忆/知识、实验记录、SSH 工作区面板；
    - `native/src/terminal.rs`：VT100/ANSI/CJK 终端仿真与选区复制。
-2. **Web 回退前端（`workbench_ui/`）**：由 `workspace.py` 以静态资源托管于 `/ui/`，适合无桌面编译环境或浏览器临时访问：
-   - `workbench_ui/app.js`：会话主控、流式对话与设置/终端调度；
-   - `workbench_ui/skills_memory.js`：技能审阅、记忆版本与科研知识弹窗；
-   - `workbench_ui/experiments.js`：实验基线记录与导出；
-   - `workbench_ui/ssh.js`：浏览器侧 SSH/SFTP 视图。
-3. **后端引擎与路由（根目录 + `workbench_routes/`）**：
+2. **后端引擎与路由（根目录 + `workbench_routes/`）**：
    - `main.py`：四模式（`agent`/`research`/`code`/`chat`）LangChain/LangGraph 实例构建与对话流；
    - `attachments.py`：文本/图片/PDF/OOXML/压缩包解析与产物抓取；
    - `workspace.py`：本地回环校验、任务执行锁、对话 WebSocket `/api/run`、服务契约与生命周期管理；
    - `workbench_routes/`：`ssh_routes.py`、`experiment_routes.py`、`memory_routes.py`。
-4. **共享接口契约（`contracts/`）**：
-   - `contracts/schemas.py`：Pydantic v2 模型，导出 `contracts/api_schema.json` 并通过 `GET /api/schema` 对外暴露，保障 Python 后端、Rust 客户端与 Web 端字段一致。
+3. **共享接口契约（`contracts/`）**：
+   - `contracts/schemas.py` 定义 Pydantic v2 模型，生成 `contracts/api_schema.json`，由 `GET /api/schema` 提供给客户端。
 
 ## 统一持久化层（`storage_base.py`）
 

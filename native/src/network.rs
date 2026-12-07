@@ -1042,7 +1042,7 @@ fn health(client: &Client, base_url: &str) -> Result<Health, String> {
         && let Some(workspace) = value["workspace"].as_str()
     {
         let compatible = [
-            "workspace_ui_v1",
+            "native_workbench_v1",
             "session_archive",
             "projects",
             "approval_modes",
