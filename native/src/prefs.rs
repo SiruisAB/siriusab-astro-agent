@@ -254,10 +254,10 @@ pub(crate) fn find_project_root() -> Option<PathBuf> {
     if let Ok(current) = env::current_dir() {
         candidates.push(current);
     }
-    if let Ok(executable) = env::current_exe() {
-        if let Some(parent) = executable.parent() {
-            candidates.push(parent.to_path_buf());
-        }
+    if let Ok(executable) = env::current_exe()
+        && let Some(parent) = executable.parent()
+    {
+        candidates.push(parent.to_path_buf());
     }
 
     for candidate in candidates {
@@ -269,7 +269,6 @@ pub(crate) fn find_project_root() -> Option<PathBuf> {
     }
     None
 }
-
 
 pub(crate) fn pretty_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())

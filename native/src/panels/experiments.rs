@@ -513,8 +513,10 @@ mod tests {
     #[test]
     fn experiments_page_requests_list_once_and_stops_spinner() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut panels = Panels::default();
-        panels.page = Page::Experiments;
+        let mut panels = Panels {
+            page: Page::Experiments,
+            ..Panels::default()
+        };
 
         panels.ensure_page(&tx);
         let req = match rx.try_recv().expect("initial experiment_list request") {

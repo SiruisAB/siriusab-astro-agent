@@ -2,20 +2,21 @@ import base64
 import io
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from pypdf import PdfWriter
 from pypdf.generic import (
-    DecodedStreamObject, DictionaryObject, NameObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
 )
 
 from workspace import ATTACH_MAX_BYTES, _turn_attachments, create_app
-
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR5cAAAAASUVORK5CYII="
@@ -146,9 +147,8 @@ class AgentAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(value["path"], copy["path"])
         path = Path(_turn_attachments(self.root, [value["path"]], "agent", False)[0])
         self.assertEqual(path.read_bytes(), b"first")
-        with tempfile.TemporaryDirectory() as other:
-            with self.assertRaises(ValueError):
-                _turn_attachments(Path(other).resolve(), [value["path"]], "agent", False)
+        with tempfile.TemporaryDirectory() as other, self.assertRaises(ValueError):
+            _turn_attachments(Path(other).resolve(), [value["path"]], "agent", False)
         for mode, resume in (("research", False), ("agent", True)):
             with self.assertRaises(ValueError):
                 _turn_attachments(self.root, [value["path"]], mode, resume)

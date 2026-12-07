@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 from chatstore import ChatHistoryChanged
 from knowledge_store import KnowledgeChanged
 from memory_retrieval import MemorySearch, resolve_source
 from web_advisor import secret_values
+from web_browser import UserActionRequired
 from web_browser_controls import collect_job, view_job
 
 
@@ -164,10 +165,9 @@ def register_memory_routes(
         async with browser_controls:
             try:
                 extracted = await collect_job(job)
-            except Exception as exc:
-                from web_browser import UserActionRequired
-                if isinstance(exc, UserActionRequired):
-                    raise web.HTTPConflict(text=str(exc)) from None
+            except UserActionRequired as exc:
+                raise web.HTTPConflict(text=str(exc)) from None
+            except (ClientError, OSError, RuntimeError, ValueError, KeyError, TypeError):
                 raise web.HTTPServiceUnavailable(
                     text="无法从该官网标签页读取回复；请检查浏览器、CDP 地址或标签页是否仍打开。没有重新发送任务。"
                 ) from None
@@ -241,10 +241,9 @@ def register_memory_routes(
         async with browser_controls:
             try:
                 return web.json_response(await view_job(job, focus=request.match_info["action"] == "focus"))
-            except Exception as exc:
-                from web_browser import UserActionRequired
-                if isinstance(exc, UserActionRequired):
-                    raise web.HTTPConflict(text=str(exc)) from None
+            except UserActionRequired as exc:
+                raise web.HTTPConflict(text=str(exc)) from None
+            except (ClientError, OSError, RuntimeError, ValueError, KeyError, TypeError):
                 raise web.HTTPServiceUnavailable(
                     text="无法读取该任务的官网标签页；请检查浏览器、CDP 地址或标签页是否仍打开。没有重新发送任务。"
                 ) from None
@@ -272,7 +271,7 @@ def register_memory_routes(
         try:
             data = await request.json()
             if not isinstance(data, dict):
-                raise ValueError("知识条目请求无效")
+                raise TypeError("知识条目请求无效")
             if running.locked():
                 raise KnowledgeChanged("工作台正在处理任务，请稍后更改科研知识。")
 
@@ -333,7 +332,7 @@ def register_memory_routes(
         try:
             data = await request.json()
             if not isinstance(data, dict) or not isinstance(data.get("token"), dict):
-                raise ValueError("缺少摘要版本校验信息")
+                raise TypeError("缺少摘要版本校验信息")
             vid = data.get("version_id")
             if vid is not None and not isinstance(vid, str):
                 raise ValueError("无效的摘要版本")

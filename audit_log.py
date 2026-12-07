@@ -6,12 +6,12 @@ import json
 import os
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from skill_store import no_links
-from web_advisor import check_text
+from web_advisor import redact_answer
 
 MAX_AUDIT_BYTES = 2 * 1024 * 1024
 KEEP_RECENT_ON_ROTATE = 1000
@@ -19,7 +19,7 @@ _WRITE_LOCK = threading.Lock()
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def rollback_hint_for(
@@ -45,9 +45,8 @@ def rollback_hint_for(
         if any(tok in tgt for tok in ("set-content", "out-file", "> ", "pip install", "conda install")):
             return "涉及环境或文件覆写：建议先查看工作区 Git 差异或保留环境导出 (`conda list --explicit`)。"
         return "可在活动日志对照工具参数，必要时通过 Git 或 .workbench 历史版本回溯。"
-    if category == "fs":
-        if "delete" in act or "write" in act or "edit" in act:
-            return "文件变更可通过 `git diff` / `git checkout -- <file>`（已跟踪文件）或事前备份还原。"
+    if category == "fs" and ("delete" in act or "write" in act or "edit" in act):
+        return "文件变更可通过 `git diff` / `git checkout -- <file>`（已跟踪文件）或事前备份还原。"
     if category == "settings":
         return "设置已以原子替换保存至 .workbench/settings.json；可在设置面板手动恢复或参考 .env。"
     if category == "ssh_terminal":
@@ -60,14 +59,7 @@ def _scrub_value(text: str, extra_secrets: list[str] | None = None) -> str:
     for secret in extra_secrets or ():
         if isinstance(secret, str) and len(secret) >= 8 and secret in value:
             value = value.replace(secret, "[REDACTED]")
-    try:
-        # Re-use redaction check to strip embedded secrets if present
-        redacted, _hits = check_text(value, extra_secrets or [])
-        return redacted
-    except TypeError:
-        return value
-    except Exception:
-        return value
+    return redact_answer(value, ())
 
 
 class AuditLog:

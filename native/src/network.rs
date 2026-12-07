@@ -238,22 +238,21 @@ fn run_worker(
     };
 
     // Restore the last selected folder through the verified primary service.
-    if let Ok(catalog) = get_json(&client, &format!("{base_url}/api/projects")) {
-        if let Some(id) = catalog["last_project"]
+    if let Ok(catalog) = get_json(&client, &format!("{base_url}/api/projects"))
+        && let Some(id) = catalog["last_project"]
             .as_str()
             .filter(|id| Some(*id) != catalog["current"].as_str())
-        {
-            match open_project(&client, &base_url, json!({"id":id})) {
-                Ok(value) => {
-                    if let Some(url) = value["base_url"].as_str() {
-                        base_url = url.to_owned();
-                    }
+    {
+        match open_project(&client, &base_url, json!({"id":id})) {
+            Ok(value) => {
+                if let Some(url) = value["base_url"].as_str() {
+                    base_url = url.to_owned();
                 }
-                Err(error) => {
-                    let _ = events.send(EventMessage::Status(format!(
-                        "项目暂不可用，已打开默认项目：{error}"
-                    )));
-                }
+            }
+            Err(error) => {
+                let _ = events.send(EventMessage::Status(format!(
+                    "项目暂不可用，已打开默认项目：{error}"
+                )));
             }
         }
     }
@@ -465,10 +464,10 @@ fn run_worker(
                 send_socket_command(&active_socket, SocketCommand::Stop);
             }
             CommandMessage::SshConnectWs { tab_id } => {
-                if let Ok(mut map) = ssh_sockets.lock() {
-                    if let Some(old) = map.remove(&tab_id) {
-                        let _ = old.send(SshSocketCmd::Close);
-                    }
+                if let Ok(mut map) = ssh_sockets.lock()
+                    && let Some(old) = map.remove(&tab_id)
+                {
+                    let _ = old.send(SshSocketCmd::Close);
                 }
                 let (ws_tx, ws_rx) = mpsc::channel();
                 if let Ok(mut map) = ssh_sockets.lock() {
@@ -484,22 +483,33 @@ fn run_worker(
                 );
                 if let Err(error) = thread::Builder::new()
                     .name(format!("astro-ssh-ws-{tab_id}"))
-                    .spawn(move || run_ssh_ws(tab_id, ws_url, origin_header, event_tx, map_ref, ws_rx))
+                    .spawn(move || {
+                        run_ssh_ws(tab_id, ws_url, origin_header, event_tx, map_ref, ws_rx)
+                    })
                 {
-                    let _ = events.send(EventMessage::Error(format!("无法启动 SSH 终端流：{error}")));
+                    let _ =
+                        events.send(EventMessage::Error(format!("无法启动 SSH 终端流：{error}")));
                 }
             }
             CommandMessage::SshInput { tab_id, data } => {
-                send_ssh_cmd(&ssh_sockets, &tab_id, SshSocketCmd::Send(json!({"kind": "input", "data": data})));
+                send_ssh_cmd(
+                    &ssh_sockets,
+                    &tab_id,
+                    SshSocketCmd::Send(json!({"kind": "input", "data": data})),
+                );
             }
             CommandMessage::SshResize { tab_id, cols, rows } => {
-                send_ssh_cmd(&ssh_sockets, &tab_id, SshSocketCmd::Send(json!({"kind": "resize", "cols": cols, "rows": rows})));
+                send_ssh_cmd(
+                    &ssh_sockets,
+                    &tab_id,
+                    SshSocketCmd::Send(json!({"kind": "resize", "cols": cols, "rows": rows})),
+                );
             }
             CommandMessage::SshDisconnectWs { tab_id } => {
-                if let Ok(mut map) = ssh_sockets.lock() {
-                    if let Some(tx) = map.remove(&tab_id) {
-                        let _ = tx.send(SshSocketCmd::Close);
-                    }
+                if let Ok(mut map) = ssh_sockets.lock()
+                    && let Some(tx) = map.remove(&tab_id)
+                {
+                    let _ = tx.send(SshSocketCmd::Close);
                 }
             }
             CommandMessage::PickSshKey => {
@@ -1027,29 +1037,30 @@ fn health(client: &Client, base_url: &str) -> Result<Health, String> {
         Ok(value) => value,
         Err(_) => return Ok(Health::Other),
     };
-    if value["service"] == "astro-agent-workbench" && value["protocol"] == 2 {
-        if let Some(workspace) = value["workspace"].as_str() {
-            let compatible = [
-                "workspace_ui_v1",
-                "session_archive",
-                "projects",
-                "approval_modes",
-                "message_details_v1",
-                "agent_attachments",
-                "ssh_workbench_v1",
-                "mode_prompts_v1",
-            ]
-            .iter()
-            .all(|required| {
-                value["capabilities"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(required)))
-            });
-            if !compatible || value["source_changed"] == true {
-                return Ok(Health::Outdated(workspace.to_owned()));
-            }
-            return Ok(Health::Project(workspace.to_owned()));
+    if value["service"] == "astro-agent-workbench"
+        && value["protocol"] == 2
+        && let Some(workspace) = value["workspace"].as_str()
+    {
+        let compatible = [
+            "workspace_ui_v1",
+            "session_archive",
+            "projects",
+            "approval_modes",
+            "message_details_v1",
+            "agent_attachments",
+            "ssh_workbench_v1",
+            "mode_prompts_v1",
+        ]
+        .iter()
+        .all(|required| {
+            value["capabilities"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(required)))
+        });
+        if !compatible || value["source_changed"] == true {
+            return Ok(Health::Outdated(workspace.to_owned()));
         }
+        return Ok(Health::Project(workspace.to_owned()));
     }
     Ok(Health::Other)
 }
@@ -1212,10 +1223,10 @@ fn send_ssh_cmd(
     tab_id: &str,
     cmd: SshSocketCmd,
 ) {
-    if let Ok(map) = ssh_sockets.lock() {
-        if let Some(tx) = map.get(tab_id) {
-            let _ = tx.send(cmd);
-        }
+    if let Ok(map) = ssh_sockets.lock()
+        && let Some(tx) = map.get(tab_id)
+    {
+        let _ = tx.send(cmd);
     }
 }
 
@@ -1447,6 +1458,34 @@ fn premature_close_error() -> String {
         .to_owned()
 }
 
+fn set_read_timeout(
+    socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+) -> Result<(), String> {
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|error| format!("设置 WebSocket 读取间隔失败：{error}")),
+        _ => Err("本机 WebSocket 未建立为明文回环连接".to_owned()),
+    }
+}
+
+fn send_socket_command(
+    active_socket: &Arc<Mutex<Option<Sender<SocketCommand>>>>,
+    command: SocketCommand,
+) {
+    if let Ok(active) = active_socket.lock()
+        && let Some(sender) = active.as_ref()
+    {
+        let _ = sender.send(command);
+    }
+}
+
+fn clear_active_socket(active_socket: &Arc<Mutex<Option<Sender<SocketCommand>>>>) {
+    if let Ok(mut active) = active_socket.lock() {
+        *active = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1525,33 +1564,5 @@ mod tests {
             matches!(receiver.try_iter().last(), Some(EventMessage::Turn(event)) if event["kind"] == "done")
         );
         server.join().unwrap();
-    }
-}
-
-fn set_read_timeout(
-    socket: &mut WebSocket<MaybeTlsStream<std::net::TcpStream>>,
-) -> Result<(), String> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(|error| format!("设置 WebSocket 读取间隔失败：{error}")),
-        _ => Err("本机 WebSocket 未建立为明文回环连接".to_owned()),
-    }
-}
-
-fn send_socket_command(
-    active_socket: &Arc<Mutex<Option<Sender<SocketCommand>>>>,
-    command: SocketCommand,
-) {
-    if let Ok(active) = active_socket.lock() {
-        if let Some(sender) = active.as_ref() {
-            let _ = sender.send(command);
-        }
-    }
-}
-
-fn clear_active_socket(active_socket: &Arc<Mutex<Option<Sender<SocketCommand>>>>) {
-    if let Ok(mut active) = active_socket.lock() {
-        *active = None;
     }
 }

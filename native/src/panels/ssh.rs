@@ -282,11 +282,11 @@ impl SshWorkspace {
         match event["kind"].as_str().unwrap_or("") {
             "snapshot" => {
                 tab.info = event["tab"].clone();
-                if let Some(b64) = event["data_b64"].as_str() {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        tab.term.clear_all();
-                        tab.term.feed_bytes(&bytes);
-                    }
+                if let Some(b64) = event["data_b64"].as_str()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                {
+                    tab.term.clear_all();
+                    tab.term.feed_bytes(&bytes);
                 }
                 if tab.status() == "connected" && tab.sftp_entries.is_empty() && !tab.sftp_loading {
                     tab.sftp_loading = true;
@@ -294,15 +294,15 @@ impl SshWorkspace {
                 }
             }
             "output" => {
-                if let Some(b64) = event["data_b64"].as_str() {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        tab.term.feed_bytes(&bytes);
-                        for reply in tab.term.take_replies() {
-                            let _ = tx.send(CommandMessage::SshInput {
-                                tab_id: tab_id.to_owned(),
-                                data: reply,
-                            });
-                        }
+                if let Some(b64) = event["data_b64"].as_str()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                {
+                    tab.term.feed_bytes(&bytes);
+                    for reply in tab.term.take_replies() {
+                        let _ = tx.send(CommandMessage::SshInput {
+                            tab_id: tab_id.to_owned(),
+                            data: reply,
+                        });
                     }
                 }
             }
@@ -323,10 +323,10 @@ impl SshWorkspace {
     pub fn handle_ws_closed(&mut self, tab_id: &str, error: Option<String>) {
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.ws_connected = false;
-            if let Some(err) = error {
-                if tab.info["error"].as_str().unwrap_or("").is_empty() {
-                    tab.info["error"] = json!(err);
-                }
+            if let Some(err) = error
+                && tab.info["error"].as_str().unwrap_or("").is_empty()
+            {
+                tab.info["error"] = json!(err);
             }
         }
     }
@@ -396,29 +396,27 @@ impl Panels {
                         )
                         .on_hover_text("把选中内容（或最近 60 行输出）填入对话输入框")
                         .clicked()
-                    {
-                        if let Some(tab) = self
+                        && let Some(tab) = self
                             .ssh
                             .active_tab
                             .as_ref()
                             .and_then(|id| self.ssh.tabs.get(id))
-                        {
-                            let selected = tab.term.selected_text();
-                            let snippet = if !selected.is_empty() {
-                                selected
-                            } else {
-                                tab.term.tail_text(60)
-                            };
-                            if !snippet.is_empty() {
-                                self.ssh.send_to_ai_pending = Some(format!(
-                                    "以下是远程服务器 `{}` 的终端输出，请帮我分析：\n```\n{}\n```\n",
-                                    tab.title(),
-                                    snippet
-                                ));
-                                self.page = crate::panels::Page::Conversation;
-                            } else {
-                                self.notice = "当前终端没有可发送的输出".into();
-                            }
+                    {
+                        let selected = tab.term.selected_text();
+                        let snippet = if !selected.is_empty() {
+                            selected
+                        } else {
+                            tab.term.tail_text(60)
+                        };
+                        if !snippet.is_empty() {
+                            self.ssh.send_to_ai_pending = Some(format!(
+                                "以下是远程服务器 `{}` 的终端输出，请帮我分析：\n```\n{}\n```\n",
+                                tab.title(),
+                                snippet
+                            ));
+                            self.page = crate::panels::Page::Conversation;
+                        } else {
+                            self.notice = "当前终端没有可发送的输出".into();
                         }
                     }
                 });
@@ -431,8 +429,8 @@ impl Panels {
                             .desired_width(210.0)
                             .hint_text("快速连接：user@host[:22]"),
                     );
-                    let enter_connect = quick_edit.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter_connect =
+                        quick_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui.add(theme::primary_button("连接").small()).clicked() || enter_connect)
                         && !self.ssh.quick_target.trim().is_empty()
                     {
@@ -875,12 +873,16 @@ impl Panels {
                 egui::ComboBox::from_id_salt("ssh-jump-combo")
                     .selected_text(current_jump_label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut d.jump_profile_id, String::new(), "直连（不使用跳板机）");
+                        ui.selectable_value(
+                            &mut d.jump_profile_id,
+                            String::new(),
+                            "直连（不使用跳板机）",
+                        );
                         for p in &self.ssh.profiles {
-                            if let (Some(pid), Some(pname)) = (p["id"].as_str(), p["name"].as_str()) {
-                                if pid != cur_id {
-                                    ui.selectable_value(&mut d.jump_profile_id, pid.to_owned(), pname);
-                                }
+                            if let (Some(pid), Some(pname)) = (p["id"].as_str(), p["name"].as_str())
+                                && pid != cur_id
+                            {
+                                ui.selectable_value(&mut d.jump_profile_id, pid.to_owned(), pname);
                             }
                         }
                     });
@@ -1566,7 +1568,14 @@ impl Panels {
                             .add_sized(
                                 [ui.available_width(), 24.0],
                                 theme::row_button(
-                                    &format!("{icon} {name}   {}", if is_dir { mode.to_owned() } else { format_size(size) }),
+                                    format!(
+                                        "{icon} {name}   {}",
+                                        if is_dir {
+                                            mode.to_owned()
+                                        } else {
+                                            format_size(size)
+                                        }
+                                    ),
                                     selected,
                                 ),
                             )
@@ -1760,22 +1769,21 @@ impl Panels {
             return true;
         }
         if key == "ssh_tab_open" {
-            if let Ok(val) = result {
-                if let Some(tab) = val.get("tab") {
-                    if let Some(tid) = tab["tab_id"].as_str().map(str::to_owned) {
-                        self.ssh.upsert_tab(tab.clone(), tx);
-                        self.ssh.active_tab = Some(tid);
-                        self.ssh.quick_target.clear();
-                    }
-                }
+            if let Ok(val) = result
+                && let Some(tab) = val.get("tab")
+                && let Some(tid) = tab["tab_id"].as_str().map(str::to_owned)
+            {
+                self.ssh.upsert_tab(tab.clone(), tx);
+                self.ssh.active_tab = Some(tid);
+                self.ssh.quick_target.clear();
             }
             return true;
         }
         if matches!(key, "ssh_tab_reconnect" | "ssh_trust_host") {
-            if let Ok(val) = result {
-                if let Some(tab) = val.get("tab") {
-                    self.ssh.upsert_tab(tab.clone(), tx);
-                }
+            if let Ok(val) = result
+                && let Some(tab) = val.get("tab")
+            {
+                self.ssh.upsert_tab(tab.clone(), tx);
             }
             return true;
         }
@@ -1816,35 +1824,50 @@ impl Panels {
         if let Some(tid) = key.strip_prefix("ssh_sftp_write:") {
             if result.is_ok() {
                 self.notice = "远程文件已保存".into();
-                let cwd = self.ssh.tabs.get(tid).map(|t| t.sftp_cwd.clone()).unwrap_or_default();
+                let cwd = self
+                    .ssh
+                    .tabs
+                    .get(tid)
+                    .map(|t| t.sftp_cwd.clone())
+                    .unwrap_or_default();
                 self.load_sftp_dir(tx, tid, &cwd);
             }
             return true;
         }
         if let Some(tid) = key.strip_prefix("ssh_sftp_mut:") {
             if result.is_ok() {
-                let cwd = self.ssh.tabs.get(tid).map(|t| t.sftp_cwd.clone()).unwrap_or_default();
+                let cwd = self
+                    .ssh
+                    .tabs
+                    .get(tid)
+                    .map(|t| t.sftp_cwd.clone())
+                    .unwrap_or_default();
                 self.load_sftp_dir(tx, tid, &cwd);
             }
             return true;
         }
         if let Some(tid) = key.strip_prefix("ssh_sftp_upload:") {
-            if let Ok(val) = result {
-                if val["cancelled"].as_bool() != Some(true) {
-                    let count = val["count"].as_u64().unwrap_or(0);
-                    self.notice = format!("已上传 {count} 个文件到远程服务器");
-                    let cwd = self.ssh.tabs.get(tid).map(|t| t.sftp_cwd.clone()).unwrap_or_default();
-                    self.load_sftp_dir(tx, tid, &cwd);
-                }
+            if let Ok(val) = result
+                && val["cancelled"].as_bool() != Some(true)
+            {
+                let count = val["count"].as_u64().unwrap_or(0);
+                self.notice = format!("已上传 {count} 个文件到远程服务器");
+                let cwd = self
+                    .ssh
+                    .tabs
+                    .get(tid)
+                    .map(|t| t.sftp_cwd.clone())
+                    .unwrap_or_default();
+                self.load_sftp_dir(tx, tid, &cwd);
             }
             return true;
         }
         if key.starts_with("ssh_sftp_download:") {
-            if let Ok(val) = result {
-                if val["cancelled"].as_bool() != Some(true) {
-                    let local_path = val["local_path"].as_str().unwrap_or("");
-                    self.notice = format!("已下载到 {local_path}");
-                }
+            if let Ok(val) = result
+                && val["cancelled"].as_bool() != Some(true)
+            {
+                let local_path = val["local_path"].as_str().unwrap_or("");
+                self.notice = format!("已下载到 {local_path}");
             }
             return true;
         }

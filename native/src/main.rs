@@ -531,44 +531,44 @@ impl NativeWorkbench {
                         event["title"].as_str().unwrap_or_default()
                     );
                 } else if event["kind"] == "steer_applied" {
-                    if let Some(id) = event["id"].as_str() {
-                        if let Some(text) = self.supplements.remove(id) {
-                            self.update_supplement_message(
-                                id,
-                                &format!("[补充已进入任务上下文]\n{text}"),
-                            );
-                        }
+                    if let Some(id) = event["id"].as_str()
+                        && let Some(text) = self.supplements.remove(id)
+                    {
+                        self.update_supplement_message(
+                            id,
+                            &format!("[补充已进入任务上下文]\n{text}"),
+                        );
                     }
                     self.status = "补充指令已进入任务上下文".into();
                 } else if event["kind"] == "steer_accepted" {
-                    if let Some(id) = event["id"].as_str() {
-                        if let Some(text) = self.supplements.get(id) {
-                            self.update_supplement_message(
-                                id,
-                                &format!("[已接收，等待安全步骤]\n{text}"),
-                            );
-                        }
+                    if let Some(id) = event["id"].as_str()
+                        && let Some(text) = self.supplements.get(id)
+                    {
+                        self.update_supplement_message(
+                            id,
+                            &format!("[已接收，等待安全步骤]\n{text}"),
+                        );
                     }
                     self.status = "补充已接收，等待安全步骤".into();
                 } else if event["kind"] == "steer_unapplied" {
                     self.restore_supplements(&event["items"]);
                     self.status = "补充尚未应用，已保留在输入框".into();
                 } else if event["kind"] == "steer_error" {
-                    if let Some(id) = event["id"].as_str() {
-                        if let Some(text) = self.supplements.remove(id) {
-                            self.update_supplement_message(
-                                id,
-                                &format!(
-                                    "[补充未提交：{}]\n{text}",
-                                    event["text"].as_str().unwrap_or("后端拒绝")
-                                ),
-                            );
-                            self.prompt = [text, self.prompt.clone()]
-                                .into_iter()
-                                .filter(|v| !v.trim().is_empty())
-                                .collect::<Vec<_>>()
-                                .join("\n\n");
-                        }
+                    if let Some(id) = event["id"].as_str()
+                        && let Some(text) = self.supplements.remove(id)
+                    {
+                        self.update_supplement_message(
+                            id,
+                            &format!(
+                                "[补充未提交：{}]\n{text}",
+                                event["text"].as_str().unwrap_or("后端拒绝")
+                            ),
+                        );
+                        self.prompt = [text, self.prompt.clone()]
+                            .into_iter()
+                            .filter(|v| !v.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
                     }
                     self.error = event["text"]
                         .as_str()
@@ -944,14 +944,14 @@ impl NativeWorkbench {
     fn restore_supplements(&mut self, items: &Value) {
         let mut restore = Vec::new();
         for item in items.as_array().into_iter().flatten() {
-            if let Some(id) = item["id"].as_str() {
-                if let Some(text) = self.supplements.remove(id) {
-                    self.update_supplement_message(
-                        id,
-                        &format!("[补充尚未应用，已保留在输入框]\n{text}"),
-                    );
-                    restore.push(text);
-                }
+            if let Some(id) = item["id"].as_str()
+                && let Some(text) = self.supplements.remove(id)
+            {
+                self.update_supplement_message(
+                    id,
+                    &format!("[补充尚未应用，已保留在输入框]\n{text}"),
+                );
+                restore.push(text);
             }
         }
         if !restore.is_empty() {
@@ -965,10 +965,10 @@ impl NativeWorkbench {
     }
 
     fn update_supplement_message(&mut self, id: &str, text: &str) {
-        if let Some(index) = self.supplement_message_indices.get(id).copied() {
-            if let Some(message) = self.messages.get_mut(index) {
-                message.text = text.to_owned();
-            }
+        if let Some(index) = self.supplement_message_indices.get(id).copied()
+            && let Some(message) = self.messages.get_mut(index)
+        {
+            message.text = text.to_owned();
         }
     }
 
@@ -1663,11 +1663,11 @@ impl NativeWorkbench {
                                 for option in
                                     interaction["options"].as_array().into_iter().flatten()
                                 {
-                                    if let Some(option) = option.as_str() {
-                                        if ui.button(option).clicked() {
-                                            pending_decision =
-                                                Some((id.clone(), json!({"answer": option})));
-                                        }
+                                    if let Some(option) = option.as_str()
+                                        && ui.button(option).clicked()
+                                    {
+                                        pending_decision =
+                                            Some((id.clone(), json!({"answer": option})));
                                     }
                                 }
                             });
@@ -1731,16 +1731,16 @@ impl NativeWorkbench {
                 }
                 if let Some(run_id) = pending["run_id"].as_str() {
                     let run_id = run_id.to_owned();
-                    if ui.button("放弃待处理任务").clicked() {
-                        if let Some(session) = self.session.clone() {
-                            self.command_tx
-                                .send(CommandMessage::Discard {
-                                    mode: self.mode.clone(),
-                                    session,
-                                    run_id,
-                                })
-                                .ok();
-                        }
+                    if ui.button("放弃待处理任务").clicked()
+                        && let Some(session) = self.session.clone()
+                    {
+                        self.command_tx
+                            .send(CommandMessage::Discard {
+                                mode: self.mode.clone(),
+                                session,
+                                run_id,
+                            })
+                            .ok();
                     }
                 }
             });
@@ -2018,14 +2018,13 @@ impl NativeWorkbench {
             if let Some(input) = self.panels.usage["input"].as_u64() {
                 ui.label(format!("输入 {input} tok"));
             }
-            if let Some(limit) = self.panels.usage["limit"].as_u64() {
-                if limit > 0 {
-                    ui.label(format!(
-                        "上下文 {:.0}%",
-                        self.panels.usage["input"].as_u64().unwrap_or(0) as f64 * 100.0
-                            / limit as f64
-                    ));
-                }
+            if let Some(limit) = self.panels.usage["limit"].as_u64()
+                && limit > 0
+            {
+                ui.label(format!(
+                    "上下文 {:.0}%",
+                    self.panels.usage["input"].as_u64().unwrap_or(0) as f64 * 100.0 / limit as f64
+                ));
             }
             if self.panels.usage["cached"].is_number() {
                 ui.label(format!("缓存 {} tok", self.panels.usage["cached"]));
@@ -2221,17 +2220,16 @@ impl NativeWorkbench {
             ui.spacing_mut().item_spacing = egui::vec2(7.0, 5.0);
             ui.spacing_mut().interact_size.y = 32.0;
             ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
-            if self.mode == "agent" {
-                if ui
+            if self.mode == "agent"
+                && ui
                     .add_enabled(
                         self.can_add_agent_attachment(),
                         egui::Button::new("＋").min_size(egui::vec2(34.0, 34.0)),
                     )
                     .on_hover_text("添加 PDF、图片、Office 文档、文本或代码附件")
                     .clicked()
-                {
-                    self.add_agent_attachments(AttachmentSelection::PickFiles);
-                }
+            {
+                self.add_agent_attachments(AttachmentSelection::PickFiles);
             }
             self.render_composer_options(ui);
             let has_text = !self.prompt.trim().is_empty();

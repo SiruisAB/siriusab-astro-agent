@@ -30,8 +30,9 @@ const ANSI_16: [egui::Color32; 16] = [
     egui::Color32::from_rgb(248, 250, 252), // 15 bright white
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TermColor {
+    #[default]
     DefaultFg,
     DefaultBg,
     Indexed(u8),
@@ -108,12 +109,6 @@ struct PenStyle {
     italic: bool,
     underline: bool,
     reverse: bool,
-}
-
-impl Default for TermColor {
-    fn default() -> Self {
-        TermColor::DefaultFg
-    }
 }
 
 impl PenStyle {
@@ -291,10 +286,10 @@ impl TerminalEmulator {
                         self.utf8_buf[self.utf8_len] = b;
                         self.utf8_len += 1;
                         if self.utf8_len == self.utf8_expected {
-                            if let Ok(s) = std::str::from_utf8(&self.utf8_buf[..self.utf8_len]) {
-                                if let Some(ch) = s.chars().next() {
-                                    self.put_char(ch);
-                                }
+                            if let Ok(s) = std::str::from_utf8(&self.utf8_buf[..self.utf8_len])
+                                && let Some(ch) = s.chars().next()
+                            {
+                                self.put_char(ch);
                             }
                             self.utf8_len = 0;
                             self.utf8_expected = 0;
@@ -638,12 +633,12 @@ impl TerminalEmulator {
                 self.title = body.to_owned();
             }
             "7" => {
-                if let Some(rest) = body.strip_prefix("file://") {
-                    if let Some((_, path)) = rest.split_once('/') {
-                        let decoded = percent_decode(&format!("/{path}"));
-                        if !decoded.is_empty() {
-                            self.remote_cwd = decoded;
-                        }
+                if let Some(rest) = body.strip_prefix("file://")
+                    && let Some((_, path)) = rest.split_once('/')
+                {
+                    let decoded = percent_decode(&format!("/{path}"));
+                    if !decoded.is_empty() {
+                        self.remote_cwd = decoded;
                     }
                 }
             }
@@ -961,10 +956,10 @@ impl TerminalEmulator {
             };
             let mut s = String::new();
             for c in c_start..=c_end {
-                if let Some(cell) = row.get(c) {
-                    if cell.width > 0 {
-                        s.push(cell.ch);
-                    }
+                if let Some(cell) = row.get(c)
+                    && cell.width > 0
+                {
+                    s.push(cell.ch);
                 }
             }
             lines.push(s.trim_end().to_owned());
@@ -1052,14 +1047,14 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(v) = u8::from_str_radix(s, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(s, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1189,12 +1184,13 @@ pub fn render_terminal(
             term.selecting = true;
         }
     }
-    if term.selecting && response.dragged_by(egui::PointerButton::Primary) {
-        if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-            let g = pointer_to_grid(pos);
-            if let Some((start, _)) = term.selection {
-                term.selection = Some((start, g));
-            }
+    if term.selecting
+        && response.dragged_by(egui::PointerButton::Primary)
+        && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+    {
+        let g = pointer_to_grid(pos);
+        if let Some((start, _)) = term.selection {
+            term.selection = Some((start, g));
         }
     }
     if response.drag_stopped() {

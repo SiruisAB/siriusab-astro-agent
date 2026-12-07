@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -31,17 +29,20 @@ class AuditAndContractTests(unittest.TestCase):
 
     def test_audit_log_redacts_secrets_and_generates_rollback_hints(self):
         audit = AuditLog(self.root)
-        secret = "sk-very-secret-test-token-12345"
+        secret = "custom-test-token-12345"
+        detected_secret = "sk-very-secret-test-token-12345"
         entry = audit.record(
             category="shell",
             action="run_powershell",
             target=f"rm -Force important.py # {secret}",
+            summary=f"command included {detected_secret}",
             outcome="approved",
             mode="code",
             session_id="s1",
             secrets=[secret],
         )
         self.assertNotIn(secret, entry["target"])
+        self.assertNotIn(detected_secret, entry["summary"])
         self.assertIn("回滚", entry["rollback_hint"])
 
         sftp_entry = audit.record(

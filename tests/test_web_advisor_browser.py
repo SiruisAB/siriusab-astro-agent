@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import socket
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import browser_env
 import web_browser
-from web_advisor import WebAdvisorStore, WebAdvisors
+from web_advisor import WebAdvisors, WebAdvisorStore
 from workbench_settings import WorkbenchSettings
 from workspace import create_app
 
@@ -132,11 +129,6 @@ class WebAdvisorCollectEndpointTests(unittest.IsolatedAsyncioTestCase):
         # Create a session first
         state_resp = await self.client.get("/api/state?mode=agent")
         self.assertEqual(state_resp.status, 200)
-        sessions_resp = await self.client.post(
-            "/api/sessions/new",
-            json={"mode": "agent"},
-            headers={"Origin": f"http://{self.server.host}:{self.server.port}"},
-        ) if False else None
         from chatstore import ChatStore
         sid = ChatStore(self.root / ".workbench" / "agent.db").create_session("advisor test")
         store = WebAdvisorStore(self.root)
@@ -232,8 +224,9 @@ class WebAdvisorCollectEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_no_confirm.status, 400)
 
     async def test_cross_session_locks_endpoint_fast_fail_and_global_resolve(self):
-        from chatstore import ChatStore
         import time
+
+        from chatstore import ChatStore
 
         store = WebAdvisorStore(self.root)
         chat_db = ChatStore(self.root / ".workbench" / "agent.db")
@@ -467,39 +460,38 @@ class RealChromiumGeminiMockTests(unittest.IsolatedAsyncioTestCase):
 
         cdp_port = _free_port()
         with tempfile.TemporaryDirectory() as profile_dir:
-            proc = subprocess.Popen(
-                [
-                    browser_exe,
-                    "--headless=new",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--remote-debugging-port={cdp_port}",
-                    "--remote-debugging-address=127.0.0.1",
-                    f"--user-data-dir={profile_dir}",
-                    "--disable-background-timer-throttling",
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding",
-                    "about:blank",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            proc = await asyncio.create_subprocess_exec(
+                browser_exe,
+                "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"--remote-debugging-port={cdp_port}",
+                "--remote-debugging-address=127.0.0.1",
+                f"--user-data-dir={profile_dir}",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "about:blank",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
             )
             try:
                 from urllib.parse import urlsplit
                 mock_base = str(mock_site.make_url("/app")).rstrip("/")
                 parsed_host = urlsplit(mock_base).hostname
                 # Wait briefly for CDP readiness
-                deadline = asyncio.get_running_loop().time() + 10
-                while True:
-                    try:
-                        import aiohttp
-                        async with aiohttp.ClientSession(trust_env=False) as http:
-                            async with http.get(f"http://127.0.0.1:{cdp_port}/json/version", timeout=aiohttp.ClientTimeout(total=1)) as r:
-                                if r.status == 200:
+                import aiohttp
+                async with (
+                    asyncio.timeout(10),
+                    aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=1)) as http,
+                ):
+                    while True:
+                        try:
+                            async with http.get(f"http://127.0.0.1:{cdp_port}/json/version") as response:
+                                if response.status == 200:
                                     break
-                    except Exception:
-                        if asyncio.get_running_loop().time() >= deadline:
-                            raise
+                        except (aiohttp.ClientError, TimeoutError):
+                            pass
                         await asyncio.sleep(0.2)
 
                 phases = []
@@ -540,8 +532,10 @@ class RealChromiumGeminiMockTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("NICER 与 GW170817 约束", result["answer"])
                 self.assertNotIn("INTERNAL_THOUGHT_MUST_BE_IGNORED", result["answer"])
             finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                    except TimeoutError:
+                        proc.kill()
+                        await proc.wait()

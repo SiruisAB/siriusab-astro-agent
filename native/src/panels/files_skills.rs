@@ -189,14 +189,14 @@ impl Panels {
                     );
                 }
             });
-        if let Some(folder) = toggle_folder {
-            if !self.files.expanded.remove(&folder) {
-                self.files.expanded.insert(folder.clone());
-                if !self.files.tree_entries.contains_key(&folder)
-                    && !self.loading(&format!("files:{folder}"))
-                {
-                    self.load_folder(tx, &folder);
-                }
+        if let Some(folder) = toggle_folder
+            && !self.files.expanded.remove(&folder)
+        {
+            self.files.expanded.insert(folder.clone());
+            if !self.files.tree_entries.contains_key(&folder)
+                && !self.loading(&format!("files:{folder}"))
+            {
+                self.load_folder(tx, &folder);
             }
         }
         if let Some(path) = open_file {

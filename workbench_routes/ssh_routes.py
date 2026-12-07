@@ -83,7 +83,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             tab = await ssh_manager.open_tab(payload)
             _audit("open_tab", f"{tab.get('user', '')}@{tab.get('host', '')}:{tab.get('port', 22)}", category="ssh_terminal", summary=tab.get("title", ""))
             return web.json_response({"tab": tab, "tabs": ssh_manager.list_tabs()})
@@ -96,7 +96,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             tab = await ssh_manager.reconnect_tab(
                 tab_id,
                 password=payload.get("password"),
@@ -157,7 +157,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_write(tab_id, payload.get("path", ""), payload.get("content", ""))
             _audit("sftp_write", payload.get("path", ""), metadata={"tab_id": tab_id})
             return web.json_response(result)
@@ -172,7 +172,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_mkdir(tab_id, payload.get("path", ""))
             _audit("sftp_mkdir", payload.get("path", ""), metadata={"tab_id": tab_id})
             return web.json_response(result)
@@ -187,7 +187,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_rename(tab_id, payload.get("old_path", ""), payload.get("new_path", ""))
             _audit("sftp_rename", f"{payload.get('old_path', '')} -> {payload.get('new_path', '')}", metadata={"tab_id": tab_id})
             return web.json_response(result)
@@ -202,7 +202,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_delete(tab_id, payload.get("path", ""), is_dir=bool(payload.get("is_dir", False)))
             _audit("sftp_delete", payload.get("path", ""), metadata={"tab_id": tab_id, "is_dir": bool(payload.get("is_dir", False))})
             return web.json_response(result)
@@ -217,7 +217,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_upload_local(tab_id, payload.get("local_path", ""), payload.get("remote_dir", ""))
             _audit("sftp_upload", f"{payload.get('local_path', '')} -> {payload.get('remote_dir', '')}", metadata={"tab_id": tab_id})
             return web.json_response(result)
@@ -232,7 +232,7 @@ def register_ssh_routes(routes: web.RouteTableDef, ssh_store, ssh_manager, *, au
         try:
             payload = await request.json()
             if not isinstance(payload, dict):
-                raise ValueError("请求格式无效")
+                raise TypeError("请求格式无效")
             result = await ssh_manager.sftp_download_local(tab_id, payload.get("remote_path", ""), payload.get("local_path", ""))
             _audit("sftp_download", f"{payload.get('remote_path', '')} -> {payload.get('local_path', '')}", metadata={"tab_id": tab_id})
             return web.json_response(result)

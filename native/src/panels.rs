@@ -123,7 +123,7 @@ impl Panels {
             return;
         }
         let now = Instant::now();
-        if self.advisor.next_status_poll.map_or(true, |due| now >= due) {
+        if self.advisor.next_status_poll.is_none_or(|due| now >= due) {
             self.advisor.next_status_poll = Some(now + std::time::Duration::from_secs(1));
             if !self.loading("advisor_jobs") {
                 self.session_get(tx, "advisor_jobs", "web-advisors");
@@ -135,7 +135,7 @@ impl Panels {
                 self.load_advisor_detail(tx);
             }
         }
-        if self.advisor.preview && self.advisor.next_image_poll.map_or(true, |due| now >= due) {
+        if self.advisor.preview && self.advisor.next_image_poll.is_none_or(|due| now >= due) {
             self.advisor.next_image_poll = Some(now + std::time::Duration::from_secs(2));
             if !self.advisor.job.is_empty() && !self.loading("advisor_image") {
                 let path = self.session_path(&format!(
@@ -736,8 +736,10 @@ mod tests {
     #[test]
     fn open_file_is_painted_beside_the_browser_instead_of_below_it() {
         let (tx, _rx) = mpsc::channel();
-        let mut panels = Panels::default();
-        panels.mode = "chat".into();
+        let mut panels = Panels {
+            mode: "chat".into(),
+            ..Panels::default()
+        };
         panels.files.selected = "docs/sample.txt".into();
         panels.data.insert(
             "files".into(),
@@ -924,8 +926,10 @@ mod tests {
     #[test]
     fn advisor_live_poll_is_scoped_and_images_require_explicit_preview() {
         let (tx, rx) = mpsc::channel();
-        let mut panels = Panels::default();
-        panels.page = Page::Advisor;
+        let mut panels = Panels {
+            page: Page::Advisor,
+            ..Panels::default()
+        };
         panels.sync_scope("agent", Some("test-session"));
         assert!(panels.wants_live_update());
         panels.tick(&tx);
@@ -972,8 +976,10 @@ mod tests {
     #[test]
     fn advisor_login_button_stays_enabled_while_chat_is_locked() {
         let (tx, _rx) = mpsc::channel();
-        let mut panels = Panels::default();
-        panels.page = Page::Advisor;
+        let mut panels = Panels {
+            page: Page::Advisor,
+            ..Panels::default()
+        };
         panels.data.insert(
             "advisor_browser".into(),
             json!({

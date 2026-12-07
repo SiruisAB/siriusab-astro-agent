@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import socket
+import sqlite3
 import stat
 import sys
 from contextlib import closing
@@ -15,7 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from shell_env import pwsh
+from shell_env import ShellUnavailable, pwsh
 from storage_base import connect_sqlite
 
 ROOT = Path(__file__).resolve().parent
@@ -51,7 +52,7 @@ def _check_python_deps() -> dict[str, Any]:
     for mod in REQUIRED_MODULES:
         try:
             importlib.import_module(mod)
-        except Exception:
+        except Exception:  # noqa: BLE001 - Module initialization can raise arbitrary errors.
             missing.append(mod)
     if missing:
         return {"name": "python_dependencies", "status": "fail", "detail": f"缺少依赖: {', '.join(missing)}"}
@@ -66,7 +67,7 @@ def _check_pwsh() -> dict[str, Any]:
     try:
         exe = pwsh()
         return {"name": "powershell_7", "status": "ok", "detail": f"pwsh 就绪: {exe}"}
-    except Exception as exc:
+    except ShellUnavailable as exc:
         return {"name": "powershell_7", "status": "warn", "detail": f"未检测到 PowerShell 7 (pwsh): {exc}"}
 
 
@@ -89,7 +90,7 @@ def _check_sqlite_stores(root: Path) -> list[dict[str, Any]]:
                 "status": "ok" if ok else "fail",
                 "detail": "quick_check ok" if ok else "; ".join(messages),
             })
-        except Exception as exc:
+        except (OSError, sqlite3.Error, ValueError) as exc:
             results.append({"name": f"sqlite:{db_path.name}", "status": "fail", "detail": str(exc)})
     if not results:
         results.append({"name": "sqlite_stores", "status": "ok", "detail": "尚未生成本地数据库文件"})
@@ -105,7 +106,7 @@ def _check_json_and_models(root: Path, *, probe_endpoints: bool = False) -> list
             data = json.loads(settings_path.read_text(encoding="utf-8"))
             models = data.get("models", {}) if isinstance(data, dict) else {}
             results.append({"name": "settings_json", "status": "ok", "detail": f"settings.json 有效（{len(models)} 个模型档案）"})
-        except Exception as exc:
+        except (OSError, ValueError, TypeError) as exc:
             results.append({"name": "settings_json", "status": "fail", "detail": f"settings.json 解析失败: {exc}"})
     else:
         results.append({"name": "settings_json", "status": "ok", "detail": "未生成 settings.json（首次启动将从 .env 初始化）"})
@@ -128,7 +129,7 @@ def _check_json_and_models(root: Path, *, probe_endpoints: bool = False) -> list
                     headers["Authorization"] = f"Bearer {key}"
                 resp = requests.get(probe_url, headers=headers, timeout=2.5)
                 probed.append(f"{name}:HTTP {resp.status_code}")
-            except Exception as exc:
+            except requests.RequestException as exc:
                 probed.append(f"{name}:unreachable({type(exc).__name__})")
     if bad_urls:
         results.append({"name": "model_endpoints", "status": "fail", "detail": f"无效模型 URL: {', '.join(bad_urls)}"})
@@ -161,7 +162,7 @@ def _check_ssh_keys(root: Path) -> dict[str, Any]:
         if warnings:
             return {"name": "ssh_profiles_and_keys", "status": "warn", "detail": "; ".join(warnings)}
         return {"name": "ssh_profiles_and_keys", "status": "ok", "detail": f"SSH 档案与密钥检查通过（{len(profiles)} 项）"}
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
         return {"name": "ssh_profiles_and_keys", "status": "fail", "detail": f"ssh.json 读取失败: {exc}"}
 
 
